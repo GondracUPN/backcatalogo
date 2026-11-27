@@ -17,6 +17,7 @@ import { SalesSyncService } from './sales-sync.service';
 import { PurchaseRequestsService } from '../purchase-requests/purchase-requests.service';
 import { runOnce } from '../../utils/run-once';
 import { requireRole } from '../../utils/staff-auth';
+import { frequentSalePlaces, normalizeSaleLocation } from '../../utils/sale-place';
 import { scopeForStaff } from '../../utils/sales-scope';
 import { requireSyncSecret } from '../../utils/shared-secret';
 
@@ -880,7 +881,7 @@ export class AdminController {
     const customerKind = ['tranquilo', 'regateador'].includes(customerKindRaw) ? customerKindRaw : 'tranquilo';
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
-    const saleLocation = salePlaceType === 'otro' ? (String(body?.saleLocation || '').trim() || null) : null;
+    const saleLocation = salePlaceType === 'otro' ? (normalizeSaleLocation(body?.saleLocation) || null) : null;
     // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
     const accesoriosStock = this.accesoriosStockSelection(staged, body);
     if (accessoryUnit) {
@@ -2305,7 +2306,7 @@ export class AdminController {
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
     const saleLocation = salePlaceType === 'otro'
-      ? (String(body?.saleLocation || '').trim() || null)
+      ? (normalizeSaleLocation(body?.saleLocation) || null)
       : null;
     const mgr = this.productRepo.manager;
     const saleRows = await mgr.query(
@@ -2809,6 +2810,26 @@ export class AdminController {
     return { ok: true, item: inserted?.[0] || null };
   }
 
+  /** Opciones del selector «Lugar de venta»: Delivery, Shalom y los lugares con más de 10 ventas. */
+  @Get('sale-places')
+  async listSalePlaces(@Headers('authorization') authHeader: string) {
+    this.requireStaff(authHeader);
+    await this.ensureSoldRecordsTable();
+    await this.ensurePossibleClientsTable();
+    const mgr = this.productRepo.manager;
+    const rows = await mgr.query(`
+      SELECT text, sum(n)::int AS n FROM (
+        SELECT sale_location AS text, count(*)::int AS n FROM sold_records
+         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' GROUP BY 1
+        UNION ALL
+        SELECT sale_location AS text, count(*)::int AS n FROM possible_clients
+         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' AND sale_id IS NULL GROUP BY 1
+      ) places GROUP BY 1
+    `);
+    const points = await mgr.query(`SELECT id::text AS id, name, aliases, name_key, alias_keys FROM delivery_points WHERE active`).catch(() => []);
+    return { fixed: ['Delivery', 'Shalom'], frequent: frequentSalePlaces(rows, points) };
+  }
+
   @Get('possible-clients')
   async listPossibleClients(@Headers('authorization') authHeader: string) {
     const staff = this.requireStaff(authHeader);
@@ -2855,7 +2876,7 @@ export class AdminController {
     const productPrice = Number(productPriceRaw || 0);
     const customerKind = String(firstFilled(body?.customerKind, body?.customer_kind, current.customer_kind, '') || '').trim();
     const salePlaceType = String(firstFilled(body?.salePlaceType, body?.sale_place_type, current.sale_place_type, '') || '').trim();
-    const saleLocationRaw = String(firstFilled(body?.saleLocation, body?.sale_location, current.sale_location, '') || '').trim();
+    const saleLocationRaw = normalizeSaleLocation(firstFilled(body?.saleLocation, body?.sale_location, current.sale_location, ''));
     const saleLocation = salePlaceType === 'otro' ? saleLocationRaw : '';
 
     if (customerKind && !['tranquilo', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
@@ -2920,7 +2941,7 @@ export class AdminController {
     const customerKind = String(body?.customerKind || '').trim();
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
-    const saleLocation = String(body?.saleLocation || '').trim();
+    const saleLocation = normalizeSaleLocation(body?.saleLocation);
     if (!['tranquilo', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
     if (salePlaceType === 'otro' && !saleLocation) throw new BadRequestException('sale location required');
     const photoUrl = clientPhotoUrl(body?.clientPhotoUrl) || currentRows[0].client_photo_url || null;
