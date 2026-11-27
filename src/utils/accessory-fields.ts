@@ -1,5 +1,6 @@
 import { readAccessoryPack } from './accessory-pack';
 import { BadRequestException } from '@nestjs/common';
+import { sanitizeCompatibleModels } from './accessory-compatibility';
 import type { StagedProduct } from '../entities/staged-product.entity';
 
 // Los accesorios usan la condición y la presentación existentes, sin cambiar
@@ -12,6 +13,13 @@ export function accessoryFields(body: any, previousNotes: any = {}): Partial<Sta
     const pack = rawPack === null ? null : readAccessoryPack(rawPack);
     if (rawPack !== null && !pack) throw new BadRequestException('Presentación inválida: indica cantidad entera desde 2, nombre y precio positivo');
     cleanNotes = { ...previousNotes, accessoryPack: pack };
+    patch.notes = JSON.stringify(cleanNotes);
+  }
+  if (body.modelosCompatibles !== undefined) {
+    // null quita la edición manual (vuelve a regir la lista de Servicios); un array, aunque vacío, la fija.
+    if (body.modelosCompatibles !== null && !Array.isArray(body.modelosCompatibles)) throw new BadRequestException('Modelos compatibles inválidos');
+    const { modelosCompatibles: _removed, ...rest } = cleanNotes || {};
+    cleanNotes = body.modelosCompatibles === null ? rest : { ...rest, modelosCompatibles: sanitizeCompatibleModels(body.modelosCompatibles) };
     patch.notes = JSON.stringify(cleanNotes);
   }
   if (body.accessoryState !== undefined) {

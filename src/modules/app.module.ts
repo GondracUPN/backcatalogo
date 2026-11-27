@@ -23,6 +23,7 @@ import { ThemesModule } from './themes/themes.module';
 import { DeliveryModule } from './delivery/delivery.module';
 import { PurchaseRequestsModule } from './purchase-requests/purchase-requests.module';
 import { AnalyticsModule } from './analytics/analytics.module';
+import { AppointmentsModule } from './appointments/appointments.module';
 import * as dotenv from 'dotenv';
 import { databaseUrl } from '../utils/database-url';
 
@@ -51,6 +52,7 @@ const url = databaseUrl();
     DeliveryModule,
     PurchaseRequestsModule,
     AnalyticsModule,
+    AppointmentsModule,
   ],
 })
 export class AppModule {}

@@ -26,6 +26,7 @@ async function main() {
     { findOne: async () => saved || null, create: (row: any) => row,
       save: async (row: any) => (saved = { ...row, id: 'staged-acc' }),
       update: async (_: any, patch: any) => { writes.push(patch); saved = { ...saved, ...patch }; },
+      get manager() { const self = this; return { transaction: async (fn: any) => fn({ query: async () => [], getRepository: () => self }) }; },
     } as any,
     { findOne: async () => null, update: async (_: any, patch: any) => Object.assign(publication, patch), upsert: async (row: any) => { publication = row; return { identifiers: [{ id: 'public-acc' }] }; } } as any,
     { findOne: async () => publishedProduct || null, update: async (_: any, patch: any) => Object.assign(publishedProduct, patch), upsert: async (row: any) => { publishedProduct = { ...row, id: 'product-acc' }; } } as any,

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpException, InternalServerErrorException, Post, Query, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpException, InternalServerErrorException, OnModuleInit, Post, Query, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
 import { CatalogProduct } from '../../entities/catalog-product.entity';
@@ -7,17 +7,91 @@ import { StagedProduct } from '../../entities/staged-product.entity';
 import { CatalogPublic } from '../../entities/catalog-public.entity';
 import * as crypto from 'node:crypto';
 import { requireSyncSecret } from '../../utils/shared-secret';
+import { sanitizeCompatibleModels } from '../../utils/accessory-compatibility';
+import { applyAccesoriosStock, parseAccesoriosStock, revalidateCatalogTags, type AccesorioStock } from './accesorios-stock.store';
 
-type IncomingEvent = 'product.listed' | 'product.updated' | 'product.sold';
+function accessoryUnitCost(value: unknown): number | null {
+  const cost = typeof value === "number" ? value : Number.NaN;
+  return Number.isFinite(cost) && cost >= 0 ? Math.round(cost * 100) / 100 : null;
+}
+
+type IncomingEvent = 'product.listed' | 'product.updated' | 'product.sold' | 'product.accessories.updated';
+
+export { parseAccesoriosStock };
+export type { AccesorioStock };
 
 @Controller('api/sync')
-export class SyncController {
+export class SyncController implements OnModuleInit {
   constructor(
     @InjectRepository(CatalogProduct) private products: Repository<CatalogProduct>,
     @InjectRepository(SyncLog) private logs: Repository<SyncLog>,
     @InjectRepository(StagedProduct) private staged: Repository<StagedProduct>,
     @InjectRepository(CatalogPublic) private publicCatalog: Repository<CatalogPublic>,
   ) {}
+
+  // Despliegues sin la migración 1792454600000 no deben romper las lecturas del inventario.
+  async onModuleInit() {
+    const missing = async () => {
+      const rows: Array<{ column_name: string }> = await this.staged.query(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = current_schema() AND table_name = 'staged_products'
+           AND column_name IN ('accesorios_stock', 'accesorios_stock_revision')`,
+      );
+      const present = new Set((rows || []).map((row) => row.column_name));
+      return ['accesorios_stock', 'accesorios_stock_revision'].filter((column) => !present.has(column));
+    };
+    try {
+      // Solo se altera la tabla si falta algo: ALTER toma ACCESS EXCLUSIVE aunque la columna exista.
+      if (!(await missing()).length) return;
+      await this.staged.query(`ALTER TABLE staged_products ADD COLUMN IF NOT EXISTS accesorios_stock jsonb NOT NULL DEFAULT '[]'::jsonb`);
+      await this.staged.query(`ALTER TABLE staged_products ADD COLUMN IF NOT EXISTS accesorios_stock_revision integer NULL`);
+    } catch (error) {
+      // Otra instancia pudo crearlas a la vez: solo se relanza si siguen faltando.
+      let stillMissing = true;
+      try { stillMissing = (await missing()).length > 0; } catch { /* se relanza el error original */ }
+      if (!stillMissing) return;
+      // Sin estas columnas fallaría toda lectura de staged_products: mejor no arrancar.
+      console.error('[sync] No se pudieron asegurar las columnas de accesorios de stock:', error);
+      throw error;
+    }
+  }
+
+  private applyAccesoriosStock(sku: string, data: { items: AccesorioStock[]; revision: number }, sourceIds: string[] = []) {
+    return applyAccesoriosStock(this.products.manager, sku, data, sourceIds);
+  }
+
+  private revalidateCatalog() {
+    return revalidateCatalogTags();
+  }
+
+  private async syncProductAccessories(idemKey: string, p: any) {
+    const sku = String(p?.sku || '').trim().replace(/^svc(?=[-_\s]*\d)/i, 'MS');
+    if (!sku) throw new BadRequestException('missing sku');
+    const data = parseAccesoriosStock(p);
+    if (!data) throw new BadRequestException('Invalid accesoriosStock');
+    const sourceIds = [this.toDeterministicUuid(sku), ...(p?.id != null && String(p.id).trim() ? [this.toDeterministicUuid(String(p.id))] : [])];
+    const result = await this.applyAccesoriosStock(sku, data, sourceIds);
+    if (!(await this.logs.findOne({ where: { idem_key: idemKey } }))) {
+      await this.logs.save(this.logs.create({ idem_key: idemKey }));
+    }
+    if (result === 'applied') await this.revalidateCatalog();
+    // Servicios reintenta hasta recibir productAccessoriesUpdated. Una revisión
+    // antigua o una ficha inexistente se confirman sin cambios: product.listed
+    // ya lleva la revisión vigente cuando la ficha se crea.
+    return { ok: true, productAccessoriesUpdated: true, ...(result === 'applied' ? {} : { skipped: result }) };
+  }
+
+  /** product.listed también trae los accesorios; datos inválidos no bloquean el resto de la ficha. */
+  private async applyListedAccesoriosStock(sku: string, p: any, sid?: string) {
+    let data: ReturnType<typeof parseAccesoriosStock> = null;
+    try {
+      data = parseAccesoriosStock(p);
+    } catch {
+      console.warn('[sync] product.listed con accesoriosStock inválido; se ignoran esos campos', sku);
+      return;
+    }
+    if (data) await this.applyAccesoriosStock(sku, data, sid ? [sid] : []);
+  }
 
   private parseNotes(notes?: string | null) {
     try {
@@ -163,9 +237,10 @@ export class SyncController {
       // Ventas iniciadas en el catálogo todavía sin confirmar en Servicios:
       // restarlas del snapshot local evita ofrecer dos veces esas unidades.
       let pending = 0;
-      const tables = await em.query("SELECT to_regclass('sold_records') AS sales, to_regclass('sale_sync_events') AS events");
+      const tables = await em.query("SELECT to_regclass('sold_records') AS sales, to_regclass('sale_sync_events') AS events, (SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'sold_records' AND column_name = 'quantity')::int AS has_quantity");
       if (tables[0]?.sales && tables[0]?.events) {
-        const rows = await em.query(`SELECT count(*)::int AS qty FROM sold_records s
+        // Cada venta descuenta su cantidad (columna quantity); sin ella, una unidad por fila.
+        const rows = await em.query(`SELECT ${tables[0]?.has_quantity ? 'COALESCE(sum(s.quantity), 0)' : 'count(*)'}::int AS qty FROM sold_records s
           WHERE s.sku = $1 AND NOT (s.id::text = ANY($2::text[]))`,
           [sku, Array.isArray(p.confirmedSales) ? p.confirmedSales.map(String) : []]);
         pending = Number(rows[0]?.qty || 0);
@@ -199,7 +274,9 @@ export class SyncController {
         product_condition: condition as any,
         presentation: existing?.presentation ?? presentation,
       }, { conflictPaths: ['sku'] });
-      const notes = JSON.stringify({ ...(this.parseNotes(previousStaged?.notes) || { tipo: 'accesorios', productCondition: condition }), accessorySourceTitle: originalTitle, ...(Number.isSafeInteger(p.accessoryCode) && p.accessoryCode > 0 ? { accessoryCode: p.accessoryCode } : {}) });
+      // Solo la lista de Servicios se actualiza aquí: notes.modelosCompatibles (edición manual) viaja intacta en el spread.
+      const servicesModels = Array.isArray(p.modelosCompatibles) ? { servicesModelosCompatibles: sanitizeCompatibleModels(p.modelosCompatibles) } : {};
+      const notes = JSON.stringify({ ...(this.parseNotes(previousStaged?.notes) || { tipo: 'accesorios', productCondition: condition }), ...servicesModels, accessorySourceTitle: originalTitle, costoCompraUnitario: accessoryUnitCost(p.costoCompraUnitario), accessoryLotIds: accessoryLotIds(sku, p.legacySkus), ...(Number.isSafeInteger(p.accessoryCode) && p.accessoryCode > 0 ? { accessoryCode: p.accessoryCode } : {}) });
       const stagedValues = { source_id: id, sku,
         title: stagedTitle, price: previousStaged?.price ?? String(p.price), stock,
         status: (manuallyPublished ? 'published' : p.selected ? 'draft' : 'hidden') as any,
@@ -242,11 +319,13 @@ export class SyncController {
     @Body() body: any,
     @Headers('x-sync-secret') syncSecret?: string,
     @Headers('authorization') authorization?: string,
-  ): Promise<{ ok: boolean; accessorySnapshot?: boolean; idempotent?: boolean; skipped?: string; published?: boolean; previouslyPublished?: boolean; sold?: boolean; merged?: boolean }> {
+  ): Promise<{ ok: boolean; accessorySnapshot?: boolean; productAccessoriesUpdated?: boolean; idempotent?: boolean; skipped?: string; published?: boolean; previouslyPublished?: boolean; sold?: boolean; merged?: boolean }> {
     requireSyncSecret({ secret: syncSecret, authorization });
     if (!idemKey) throw new UnauthorizedException('missing idempotency key');
 
     if (body?.event === 'accessory.snapshot') return this.syncAccessory(idemKey, body.product);
+    // Antes del atajo idempotente genérico: Servicios exige productAccessoriesUpdated en cada confirmación.
+    if (body?.event === 'product.accessories.updated') return this.syncProductAccessories(idemKey, body.product);
 
     const exists = await this.logs.findOne({ where: { idem_key: idemKey } });
     if (exists) return { ok: true, idempotent: true };
@@ -265,6 +344,8 @@ export class SyncController {
     ]);
     const protection = await this.getExistingProtection(sku, existingProduct, existingStaged);
     if ((existingProduct || existingStaged) && (protection.protected || protection.status !== 'listed')) {
+      // La ficha protegida conserva sus datos comerciales, pero sí recibe los accesorios de stock.
+      if (evt === 'product.listed') await this.applyListedAccesoriosStock(sku, p, sid);
       await this.logs.save(this.logs.create({ idem_key: idemKey }));
       return {
         ok: true,
@@ -437,6 +518,7 @@ export class SyncController {
       },
       { conflictPaths: ['source_id'] },
     );
+    if (evt === 'product.listed') await this.applyListedAccesoriosStock(sku, p, sid);
 
     await this.logs.save(this.logs.create({ idem_key: idemKey }));
 
@@ -456,4 +538,16 @@ export class SyncController {
 
     return { ok: true };
   }
+}
+
+/** Lotes de Servicios que forman la fila del accesorio (acc-lot-<id> y MS-<loteId> heredados). */
+function accessoryLotIds(sku: string, legacySkus: unknown): number[] {
+  const ids = new Set<number>();
+  const own = /^acc-lot-(\d+)$/.exec(sku);
+  if (own) ids.add(Number(own[1]));
+  for (const legacy of Array.isArray(legacySkus) ? legacySkus : []) {
+    const match = /^MS-(\d+)$/.exec(String(legacy));
+    if (match) ids.add(Number(match[1]));
+  }
+  return [...ids].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 200);
 }

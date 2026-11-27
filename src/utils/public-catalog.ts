@@ -2,6 +2,7 @@
 // incluye el precio mínimo de oferta ni datos internos de las notas (costo,
 // proveedor…). Lo usan el catálogo y el carrito.
 import { readAccessoryPack } from './accessory-pack';
+import { effectiveCompatibleModels } from './accessory-compatibility';
 import { CatalogProduct } from '../entities/catalog-product.entity';
 import { StagedProduct } from '../entities/staged-product.entity';
 import { normalizeAppleTitle, normalizeColorName } from './display-names';
@@ -99,6 +100,11 @@ export function publicStaged(staged: StagedProduct | null) {
     color: normalizeColorName(staged.color) || null,
     includes: staged.includes,
     includes_extra: staged.includes_extra,
+    // Solo el nombre: el productoId del lote es interno de Servicios.
+    accesorios_stock: (Array.isArray(staged.accesorios_stock) ? staged.accesorios_stock : [])
+      .map((item) => String(item?.nombre || '').trim()).filter(Boolean),
+    // Solo los nombres efectivos (manual > Servicios); las notas crudas no se publican.
+    compatibleModels: staged.category === 'accesorios' ? effectiveCompatibleModels(parseRowNotes(staged)) : [],
     keyboard_layout: staged.keyboard_layout,
     presentation: staged.presentation ?? null,
     sale_type: staged.sale_type,

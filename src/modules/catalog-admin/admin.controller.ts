@@ -1,6 +1,8 @@
 import { withdrawAccessoryFromServices } from '../../utils/accessory-withdrawal';
+import { normalizeCustomerContact } from '../../utils/customer-contact';
 import { accessoryFields } from '../../utils/accessory-fields';
-import { BadRequestException, ForbiddenException, Body, Controller, Get, Headers, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
+import { carryCompatibilityNotes, withoutCompatibilityNotes } from '../../utils/accessory-compatibility';
+import { BadRequestException, ConflictException, ForbiddenException, Body, Controller, Get, Headers, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, ILike, In, IsNull, Not } from 'typeorm';
 import { randomUUID } from 'crypto';
@@ -139,6 +141,7 @@ function stripCostFromNotes(notes: unknown) {
   if (!parsed || typeof parsed !== 'object') return notes;
   const copy: any = { ...parsed };
   delete copy.valor;
+  delete copy.costoCompraUnitario;
   if (copy.specs && typeof copy.specs === 'object') {
     copy.specs = { ...copy.specs };
     delete copy.specs.valor;
@@ -146,11 +149,33 @@ function stripCostFromNotes(notes: unknown) {
   return typeof notes === 'string' ? stringifyNotes(copy) : copy;
 }
 
-function withoutCost<T>(row: T): T {
+export function withoutCost<T>(row: T): T {
   const record = row as any;
   if (!record || typeof record !== 'object') return row;
   if (record.owner_user_id !== null && record.owner_user_id !== undefined) return row;
-  return { ...record, notes: stripCostFromNotes(record.notes) };
+  const safe = { ...record, notes: stripCostFromNotes(record.notes) };
+  if (Array.isArray(record.accesorios_stock)) {
+    safe.accesorios_stock = record.accesorios_stock.map((item: any) => {
+      if (!item || typeof item !== 'object') return item;
+      const { costoCompraUnitario: _cost, ...rest } = item;
+      return rest;
+    });
+  }
+  return safe;
+}
+
+/**
+ * Cantidad de una venta. Solo los accesorios sueltos (stock por lotes) admiten más de una unidad;
+ * en equipos debe ser 1 o ausente. El importe (salePrice) siempre es el total de la venta.
+ */
+function saleQuantity(raw: unknown, accessoryStock: boolean): number {
+  if (raw === undefined || raw === null || raw === '') return 1;
+  const quantity = typeof raw === 'string' && /^d+$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+  if (typeof quantity !== 'number' || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 2147483647) {
+    throw new BadRequestException('Cantidad inválida: indica un entero desde 1');
+  }
+  if (!accessoryStock && quantity !== 1) throw new BadRequestException('Solo los accesorios sueltos se venden por cantidad');
+  return quantity;
 }
 
 function preserveCostInNotes(nextNotes: unknown, previousNotes: unknown) {
@@ -159,6 +184,7 @@ function preserveCostInNotes(nextNotes: unknown, previousNotes: unknown) {
   if (!next || typeof next !== 'object') return nextNotes;
   const merged: any = { ...next };
   if (previous.valor !== undefined) merged.valor = previous.valor;
+  if (previous.costoCompraUnitario !== undefined) merged.costoCompraUnitario = previous.costoCompraUnitario;
   if (previous.specs?.valor !== undefined) merged.specs = { ...(merged.specs || {}), valor: previous.specs.valor };
   return typeof nextNotes === 'string' ? stringifyNotes(merged) : merged;
 }
@@ -308,6 +334,42 @@ export class AdminController {
     if (actual !== expected) throw new UnauthorizedException();
   }
 
+  /**
+   * Accesorios de stock que se entregan con la unidad vendida. Sin revisión de
+   * Servicios no se envía nada. Si el cliente no manda selección se entregan
+   * todos (marcados por defecto). La selección debe corresponder a la revisión
+   * que se mostró; si la ficha cambió, Servicios la rechazaría.
+   */
+  private accesoriosStockSelection(unit: StagedProduct | null | undefined, body: any) {
+    const revision = unit?.accesorios_stock_revision;
+    if (revision === null || revision === undefined) return { ids: null as number[] | null, revision: null as number | null };
+    const current = (Array.isArray(unit?.accesorios_stock) ? unit!.accesorios_stock : []).map((item) => Number(item?.productoId));
+    // En stock sellado el backend puede vender otra unidad del grupo distinta a
+    // la mostrada en el modal: sus accesorios nunca se revisaron.
+    const shownUnitId = String(body?.accesoriosStockUnitId ?? '').trim();
+    if (shownUnitId && unit && shownUnitId !== String(unit.id)) {
+      if (!current.length) return { ids: [] as number[], revision };
+      const names = (unit.accesorios_stock || []).map((item) => item?.nombre).filter(Boolean).join(', ');
+      throw new ConflictException(`La unidad que se venderá (${unit.sku || 'otra unidad'}) lleva otros accesorios incluidos: ${names}. Véndela desde su propia fila para revisarlos.`);
+    }
+    const rawIds = body?.accesoriosStockIds;
+    if (rawIds === undefined || rawIds === null) {
+      // Si el cliente sí abrió el modal (manda la unidad) pero no la selección, la ficha cambió mientras tanto: hay que revisarla.
+      if (shownUnitId && current.length) throw new ConflictException('Los accesorios incluidos cambiaron. Vuelve a abrir la venta para revisarlos.');
+      if (shownUnitId) return { ids: [] as number[], revision };
+      return { ids: current, revision };
+    }
+    const shownRevision = body?.accesoriosStockRevision;
+    if (!Array.isArray(rawIds) || rawIds.some((id: unknown) => !Number.isSafeInteger(id) || (id as number) < 1)
+      || new Set(rawIds).size !== rawIds.length || !Number.isSafeInteger(shownRevision)) {
+      throw new BadRequestException('Selección de accesorios incluidos inválida');
+    }
+    if (shownRevision !== revision || rawIds.some((id: number) => !current.includes(id))) {
+      throw new ConflictException('Los accesorios incluidos cambiaron. Vuelve a abrir la venta para revisarlos.');
+    }
+    return { ids: rawIds as number[], revision };
+  }
+
   private async ensureCartAvailable() {
     const rows = await this.productRepo.manager.query(`SELECT to_regclass('public.cart_items') as name`);
     if (!rows?.[0]?.name) throw new BadRequestException('cart not available');
@@ -337,6 +399,13 @@ export class AdminController {
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS product_image_url text NULL`);
         // La foto del cliente se publica en la portada salvo que el equipo la oculte.
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS client_photo_public boolean NOT NULL DEFAULT true`);
+        // Accesorios de stock entregados con el equipo y revisión de la ficha mostrada.
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_stock_ids jsonb NULL`);
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_stock_revision integer NULL`);
+        // Accesorios sueltos vendidos por cantidad y lo que Servicios confirmó entregar con el equipo.
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS quantity integer NOT NULL DEFAULT 1`);
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_desglose jsonb NULL`);
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_confirmados_at timestamptz NULL`);
       })().catch((error) => {
         this.soldRecordsReady = null;
         throw error;
@@ -543,7 +612,9 @@ export class AdminController {
       if (tries === 9) throw new BadRequestException('SKU no disponible');
     }
 
-    const accessory = category === 'accesorios' ? accessoryFields(body, parseNotes(body?.notes) || {}) : {};
+    // La lista manual solo entra por el campo saneado modelosCompatibles; la de Servicios, solo por snapshot.
+    const incomingNotes = typeof body?.notes === 'string' ? withoutCompatibilityNotes(parseNotes(body.notes)) : null;
+    const accessory = category === 'accesorios' ? accessoryFields(body, incomingNotes || {}) : {};
     if (category === 'accesorios') {
       if (!String(body?.title || '').trim()) throw new BadRequestException('Título requerido');
       if (!Number.isFinite(Number(body?.price)) || Number(body.price) <= 0) throw new BadRequestException('Precio inválido');
@@ -559,7 +630,7 @@ export class AdminController {
       category,
       tags: null,
       images: Array.isArray(body?.images) ? body.images : [],
-      notes: typeof body?.notes === 'string' ? body.notes : null,
+      notes: incomingNotes ? JSON.stringify(incomingNotes) : null,
       sale_type: saleType,
       ...accessory,
       owner_user_id: String(staff.role || '').toUpperCase() === 'VENDEDOR' && !staff.canViewServiceInventory ? Number(staff.sub) : null,
@@ -635,6 +706,7 @@ export class AdminController {
       if (body.accessoryCosts !== undefined && !isAdminStaff(staff) && staged.owner_user_id == null) {
         throw new ForbiddenException('Sin permiso para editar costos');
       }
+      if ('notes' in patch) patch.notes = JSON.stringify(carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(staged.notes), { sku: staged.sku }));
       Object.assign(patch, accessoryFields(body, parseNotes(patch.notes ?? staged.notes) || {}));
     }
     const saleType = String(patch.sale_type ?? staged.sale_type ?? '').toUpperCase();
@@ -723,6 +795,21 @@ export class AdminController {
       // El vendedor recibió las notas sin costo; no debe borrarlo al guardar.
       patch.notes = preserveCostInNotes(patch.notes, staged.notes);
     }
+    if (category === 'accesorios' && 'notes' in patch && staged.sku) {
+      // Un snapshot de Servicios puede haber cambiado las notas desde la lectura de arriba: con el mismo candado
+      // que syncAccessory se relee la fila y las claves que no son del navegador se toman de lo guardado.
+      await this.stagedRepo.manager.transaction(async (em) => {
+        await em.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['accessory:' + staged.sku]);
+        const fresh = await em.getRepository(StagedProduct).findOne({ where: { id } });
+        if (fresh) {
+          let next = carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(fresh.notes), { sku: fresh.sku, manualFromIncoming: body.modelosCompatibles !== undefined });
+          if (!isAdminStaff(staff) && fresh.owner_user_id == null) next = parseNotes(preserveCostInNotes(next, fresh.notes));
+          patch.notes = JSON.stringify(next);
+        }
+        await em.getRepository(StagedProduct).update({ id }, patch);
+      });
+      return { ok: true };
+    }
     await this.stagedRepo.update({ id }, patch);
     return { ok: true };
   }
@@ -763,17 +850,6 @@ export class AdminController {
     if (stagedStatus === 'published' || stagedStatus === 'hidden') {
       throw new BadRequestException('El producto no se puede vender desde inventario en su estado actual');
     }
-    if (stagedStatus === 'sold' || Number(staged.stock || 0) <= 0) {
-      await this.ensureSoldRecordsTable();
-      const activeSales = await this.productRepo.manager.query(
-        `SELECT id FROM sold_records WHERE LOWER(COALESCE(sku, '')) = LOWER($1) LIMIT 1`,
-        [staged.sku || ''],
-      );
-      if (activeSales.length) throw new BadRequestException('Este producto ya tiene una venta activa');
-      staged.status = 'draft';
-      staged.stock = 1;
-      await this.stagedRepo.update({ id: staged.id }, { status: 'draft' as any, stock: 1 });
-    }
 
     const soldAt = saleDateValue(body?.saleDate);
     if (!soldAt) throw new BadRequestException('invalid sale date');
@@ -781,7 +857,10 @@ export class AdminController {
     const parsedSalePrice = explicitSalePrice === undefined || explicitSalePrice === null || explicitSalePrice === ''
       ? Number.NaN
       : Number(explicitSalePrice);
-    const fallbackPrice = Number(staged.price || 0);
+    const accessoryUnit = String(staged.category || '').toLowerCase() === 'accesorios';
+    const quantity = saleQuantity(body?.cantidad, accessoryUnit);
+    // En accesorios el importe es el total de la venta; sin importe explícito, precio unitario por cantidad.
+    const fallbackPrice = Number(staged.price || 0) * quantity;
     const price = Number.isFinite(parsedSalePrice) ? parsedSalePrice : (Number.isFinite(fallbackPrice) ? fallbackPrice : 0);
     if (price < 0) throw new BadRequestException('invalid sale price');
     const rawExchangeRate = body?.exchangeRate;
@@ -793,8 +872,8 @@ export class AdminController {
     }
 
     const customerName = String(body?.name || body?.customerName || '').trim();
-    const customerPhone = String(body?.phone || body?.customerPhone || '').replace(/\D+/g, '');
-    if (!customerName || !customerPhone) throw new BadRequestException('customer name and phone required');
+    const customerPhone = normalizeCustomerContact(body?.phone || body?.customerPhone);
+    if (!customerName || !customerPhone) throw new BadRequestException('Indica el nombre y el número o usuario de WhatsApp del cliente');
     const photoUrl = clientPhotoUrl(body?.clientPhotoUrl);
     const productImageUrl = primaryImage(staged.images);
     const customerKindRaw = String(body?.customerKind || '').trim();
@@ -802,21 +881,51 @@ export class AdminController {
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
     const saleLocation = salePlaceType === 'otro' ? (String(body?.saleLocation || '').trim() || null) : null;
-    const nextStock = Math.max(0, Number(staged.stock || 0) - 1);
+    // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
+    const accesoriosStock = this.accesoriosStockSelection(staged, body);
+    if (accessoryUnit) {
+      if (Number(staged.stock || 0) < quantity) {
+        throw new BadRequestException(`Stock insuficiente: quedan ${Math.max(0, Number(staged.stock || 0))} unidades`);
+      }
+    } else if (stagedStatus === 'sold' || Number(staged.stock || 0) <= 0) {
+      await this.ensureSoldRecordsTable();
+      const activeSales = await this.productRepo.manager.query(
+        `SELECT id FROM sold_records WHERE LOWER(COALESCE(sku, '')) = LOWER($1) LIMIT 1`,
+        [staged.sku || ''],
+      );
+      if (activeSales.length) throw new BadRequestException('Este producto ya tiene una venta activa');
+      staged.status = 'draft';
+      staged.stock = 1;
+    }
+    let nextStock = Math.max(0, Number(staged.stock || 0) - quantity);
 
     await this.ensureSoldRecordsTable();
     await this.ensurePossibleClientsTable();
     let createdSale: any = null;
     await this.productRepo.manager.transaction(async (mgr) => {
-      await mgr.update(
-        StagedProduct,
-        { id },
-        { stock: nextStock, status: nextStock <= 0 ? ('sold' as any) : staged.status },
-      );
+      if (accessoryUnit) {
+        // Descuento atómico: dos ventas simultáneas no pueden vender más de lo que hay.
+        const result = await mgr.query(
+          `UPDATE staged_products SET stock = stock - $2, status = CASE WHEN stock - $2 <= 0 THEN 'sold' ELSE status END
+           WHERE id = $1 AND stock >= $2 RETURNING stock`,
+          [id, quantity],
+        );
+        const updated = Array.isArray(result?.[0]) ? result[0] : result;
+        if (!Array.isArray(updated) || !updated.length) throw new BadRequestException('Stock insuficiente para esta venta');
+        nextStock = Number(updated[0].stock);
+        // La fila de products del accesorio (si existe) sigue a su ficha de inventario.
+        await mgr.query(`UPDATE products SET stock = $2 WHERE sku = $1`, [staged.sku, nextStock]);
+      } else {
+        await mgr.update(
+          StagedProduct,
+          { id },
+          { stock: nextStock, status: nextStock <= 0 ? ('sold' as any) : staged.status },
+        );
+      }
       const saleRows = await mgr.query(
-        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
-        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl],
+        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17) RETURNING *`,
+        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity],
       );
       createdSale = saleRows[0];
       await mgr.query(
@@ -2023,7 +2132,16 @@ export class AdminController {
     if (!product) throw new BadRequestException('product not found');
     // Marcar el producto como vendido (se acepta fecha en body pero no se persiste aún)
     let currentStock = Math.max(0, Number(product.stock || 0));
-    if (product.status === 'sold' || currentStock <= 0) {
+    let restoreProduct = false;
+    let restoreLinkedId: string | null = null;
+    const mainStaged = product.sku ? await this.stagedRepo.findOne({ where: { sku: product.sku } }) : null;
+    const isAccessoryStock = mainStaged?.category === 'accesorios';
+    const quantity = saleQuantity(body?.cantidad, isAccessoryStock);
+    if (isAccessoryStock && currentStock < quantity) {
+      throw new BadRequestException(`Stock insuficiente: quedan ${currentStock} unidades`);
+    }
+    if (!isAccessoryStock && (product.status === 'sold' || currentStock <= 0)) {
+      restoreProduct = true;
       await this.ensureSoldRecordsTable();
       const activeSales = await this.productRepo.manager.query(
         `SELECT id FROM sold_records
@@ -2035,10 +2153,9 @@ export class AdminController {
       currentStock = 1;
       product.status = 'listed' as any;
       product.stock = 1;
-      await this.productRepo.update({ id: productId }, { status: 'listed' as any, stock: 1 });
+      // La escritura se aplica más abajo, tras validar la venta completa.
     }
 
-    const mainStaged = product.sku ? await this.stagedRepo.findOne({ where: { sku: product.sku } }) : null;
     if (mainStaged) this.assertStagedAccess(staff, mainStaged);
     const mainNotes = parseNotes(mainStaged?.notes);
     const linkedSkusFromMain = Array.isArray(mainNotes?.linkedSkus)
@@ -2085,13 +2202,9 @@ export class AdminController {
       }
       candidate.status = 'published' as any;
       candidate.stock = Math.max(1, Number(candidate.stock || 0));
-      await this.stagedRepo.update(
-        { id: candidate.id },
-        { status: 'published' as any, stock: candidate.stock },
-      );
+      restoreLinkedId = candidate.id;
       requestedLinked = candidate;
     }
-    const isAccessoryStock = mainStaged?.category === 'accesorios';
     const independentUnits = !isAccessoryStock && !isSealedCondition(
       product.product_condition || mainStaged?.product_condition || mainNotes?.productCondition || mainNotes?.estado,
     );
@@ -2100,8 +2213,34 @@ export class AdminController {
     // unidad enlazada de forma intercambiable.
     const soldLinked = requestedLinked || (!independentUnits ? availableLinked[0] : null) || null;
     const soldUnitSku = soldLinked?.sku || product.sku || '';
+    // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
+    const accesoriosStock = this.accesoriosStockSelection(soldLinked || mainStaged, body);
     const soldAt = saleDateValue(body?.saleDate);
     if (!soldAt) throw new BadRequestException('invalid sale date');
+    const explicitSalePrice = body?.salePrice;
+    const parsedSalePrice =
+      explicitSalePrice === undefined || explicitSalePrice === null || explicitSalePrice === ''
+        ? Number.NaN
+        : Number(explicitSalePrice);
+    // En accesorios el importe es el total de la venta; sin importe explícito, precio unitario por cantidad.
+    const fallbackPrice = Number(product?.price || 0) * quantity;
+    const price = Number.isFinite(parsedSalePrice)
+      ? parsedSalePrice
+      : (Number.isFinite(fallbackPrice) ? fallbackPrice : 0);
+    const rawExchangeRate = body?.exchangeRate;
+    const exchangeRate = rawExchangeRate === undefined || rawExchangeRate === null || rawExchangeRate === ''
+      ? null
+      : Number(rawExchangeRate);
+    if (exchangeRate !== null && (!Number.isFinite(exchangeRate) || exchangeRate <= 0)) {
+      throw new BadRequestException('invalid exchange rate');
+    }
+    const customerName = String(body?.name || body?.customerName || '').trim();
+    const customerPhone = normalizeCustomerContact(body?.phone || body?.customerPhone);
+    if (!customerName || !customerPhone) throw new BadRequestException('Indica el nombre y el número o usuario de WhatsApp del cliente');
+    if (restoreProduct) await this.productRepo.update({ id: productId }, { status: 'listed' as any, stock: 1 });
+    if (requestedLinked && restoreLinkedId === requestedLinked.id) {
+      await this.stagedRepo.update({ id: requestedLinked.id }, { status: 'published' as any, stock: requestedLinked.stock });
+    }
     await this.ensureSoldRecordsTable();
     const existingSale = requestedStagedId && soldUnitSku
       ? await this.productRepo.manager.query(
@@ -2110,7 +2249,7 @@ export class AdminController {
         )
       : [];
     const alreadyRecorded = existingSale.length > 0;
-    const nextStock = alreadyRecorded ? currentStock : Math.max(0, currentStock - 1);
+    const nextStock = alreadyRecorded ? currentStock : Math.max(0, currentStock - (isAccessoryStock ? quantity : 1));
     await this.productRepo.update(
       { id: productId },
       {
@@ -2158,25 +2297,6 @@ export class AdminController {
     if (alreadyRecorded) return { ok: true, reconciled: true };
     // Registrar venta en tabla auxiliar (auto-creación si no existe)
     const sku = soldUnitSku;
-    const explicitSalePrice = body?.salePrice;
-    const parsedSalePrice =
-      explicitSalePrice === undefined || explicitSalePrice === null || explicitSalePrice === ''
-        ? Number.NaN
-        : Number(explicitSalePrice);
-    const fallbackPrice = Number(product?.price || 0);
-    const price = Number.isFinite(parsedSalePrice)
-      ? parsedSalePrice
-      : (Number.isFinite(fallbackPrice) ? fallbackPrice : 0);
-    const rawExchangeRate = body?.exchangeRate;
-    const exchangeRate = rawExchangeRate === undefined || rawExchangeRate === null || rawExchangeRate === ''
-      ? null
-      : Number(rawExchangeRate);
-    if (exchangeRate !== null && (!Number.isFinite(exchangeRate) || exchangeRate <= 0)) {
-      throw new BadRequestException('invalid exchange rate');
-    }
-    const customerName = String(body?.name || body?.customerName || '').trim();
-    const customerPhone = String(body?.phone || body?.customerPhone || '').replace(/\D+/g, '');
-    if (!customerName || !customerPhone) throw new BadRequestException('customer name and phone required');
     const photoUrl = clientPhotoUrl(body?.clientPhotoUrl);
     const publicProduct = await this.publicRepo.findOne({ where: { product_id: productId } });
     const productImageUrl = primaryImage(soldLinked?.images) || primaryImage(publicProduct?.images) || primaryImage(mainStaged?.images);
@@ -2189,9 +2309,9 @@ export class AdminController {
       : null;
     const mgr = this.productRepo.manager;
     const saleRows = await mgr.query(
-      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
-      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl],
+      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17) RETURNING *`,
+      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity],
     );
     const createdSale = saleRows[0];
     await this.ensurePossibleClientsTable();
@@ -2288,9 +2408,12 @@ export class AdminController {
         inventoryNotes?.productCondition ||
         inventoryNotes?.estado ||
         inventoryNotes?.specs?.estado;
-      const restoredStock = isSealedCondition(inventoryCondition)
-        ? Math.max(1, Number(inventoryStaged.stock || 0) + 1)
-        : 1;
+      // Un accesorio suelto restituye la cantidad vendida; el resto, una unidad.
+      const restoredStock = inventoryStaged.category === 'accesorios'
+        ? Math.max(0, Number(inventoryStaged.stock || 0)) + Math.max(1, Number(record.quantity) || 1)
+        : isSealedCondition(inventoryCondition)
+          ? Math.max(1, Number(inventoryStaged.stock || 0) + 1)
+          : 1;
       await this.stagedRepo.update(
         { id: inventoryStaged.id },
         {
@@ -2324,7 +2447,19 @@ export class AdminController {
     const sealed = accessoryStock || isSealedCondition(productCondition);
     // Solo los sellados comparten una cantidad acumulada. Cada usado/open box
     // representa un equipo concreto y, al anular su venta, vuelve con stock 1.
-    const nextStock = sealed || soldIsMain ? Math.max(1, Number(product.stock || 0) + 1) : 1;
+    const restoredUnits = accessoryStock ? Math.max(1, Number(record.quantity) || 1) : 1;
+    // El stock del accesorio vive en su ficha de inventario: la fila de products puede ir por detrás de ventas hechas desde el inventario.
+    const baseStock = accessoryStock && soldStaged ? Number(soldStaged.stock || 0) : Number(product.stock || 0);
+    const nextStock = sealed || soldIsMain ? Math.max(1, baseStock + restoredUnits) : 1;
+    if (accessoryStock && soldStaged && soldIsMain && !(await this.publicRepo.findOne({ where: { product_id: productId } }))) {
+      // Accesorio vendido desde el inventario sin haberse publicado nunca: se devuelven las unidades, sin publicarlo.
+      await this.productRepo.update({ id: productId }, { stock: nextStock });
+      await this.stagedRepo.update({ id: soldStaged.id }, { stock: nextStock, status: 'draft' as any });
+      await this.ensurePossibleClientsTable();
+      await mgr.query(`DELETE FROM possible_clients WHERE sale_id = $1`, [record.id]);
+      await mgr.query(`DELETE FROM sold_records WHERE id = $1`, [record.id]);
+      return { ok: true, sync: { eventId: cancellationEventId, ...sync } };
+    }
     await this.productRepo.update({ id: productId }, { status: 'listed' as any, stock: nextStock });
     await this.publicRepo.update({ product_id: productId }, { is_published: true });
 
@@ -2414,6 +2549,7 @@ export class AdminController {
         COALESCE(p.photos_hold_reason,photo_staged.photos_hold_reason) AS photos_hold_reason,
         GREATEST(COALESCE(jsonb_array_length(photo_pub.images),0),COALESCE(jsonb_array_length(photo_staged.images),0)) AS photo_count,
         sr.sold_at + ($2::int * interval '1 day') AS photos_cleanup_at,
+        CASE WHEN photo_staged.sku=sr.sku THEN substring(photo_staged.notes::text from '"accessoryCode": *"?([0-9]+)') END AS accessory_code,
         sync.status AS sync_status,
         sync.remote_status AS sync_remote_status,
         sync.last_error AS sync_error,
@@ -2450,6 +2586,8 @@ export class AdminController {
     const items = String(staff.role).toUpperCase() === 'ADMIN' ? rows : rows.map((row: Record<string, unknown>) => {
       const safe = { ...row };
       delete safe.customer_phone;
+      // El desglose lleva ingreso, costo y ganancia por accesorio: solo ADMIN.
+      delete safe.accesorios_desglose;
       return safe;
     });
     return { items };
@@ -2475,7 +2613,7 @@ export class AdminController {
     const normalizedEventId = String(eventId || '').trim();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(normalizedEventId)) throw new BadRequestException('invalid event id');
     if (typeof body?.status !== 'string') throw new BadRequestException('invalid status');
-    return this.salesSync.updateRemoteStatus(normalizedEventId, body.status.trim());
+    return this.salesSync.updateRemoteStatus(normalizedEventId, body.status.trim(), body.confirmacionAccesoriosStock);
   }
 
   @Put('sales/:saleId')
@@ -2704,9 +2842,14 @@ export class AdminController {
       return null;
     };
     const customerName = String(firstFilled(body?.customerName, body?.customer_name, current.customer_name) || '').trim();
-    const customerPhone = String(firstFilled(body?.customerPhone, body?.customer_phone, current.customer_phone) || '').replace(/\D+/g, '');
+    // Solo se normaliza lo que el cliente envía: un contacto legado se conserva tal cual al editar otros campos.
+    const phoneInBody = body?.customerPhone !== undefined && body?.customerPhone !== null
+      || body?.customer_phone !== undefined && body?.customer_phone !== null;
+    const customerPhone = phoneInBody
+      ? normalizeCustomerContact(firstFilled(body?.customerPhone, body?.customer_phone))
+      : String(current.customer_phone ?? '').trim();
     if (!customerName) throw new BadRequestException('customer name required');
-    if (!customerPhone) throw new BadRequestException('customer phone required');
+    if (!customerPhone) throw new BadRequestException('Indica el número o usuario de WhatsApp del cliente');
 
     const productPriceRaw = firstFilled(body?.productPrice, body?.product_price, current.product_price, 0);
     const productPrice = Number(productPriceRaw || 0);

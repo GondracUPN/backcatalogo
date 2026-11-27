@@ -11,7 +11,48 @@ type SaleSyncSource = {
   sale_price?: string | number | null;
   exchange_rate?: string | number | null;
   sold_at?: string | Date | null;
+  accesorios_stock_ids?: number[] | null;
+  accesorios_stock_revision?: number | null;
+  quantity?: number | string | null;
 };
+
+export type ConfirmacionAccesoriosStock = {
+  accesoriosStockIds: number[];
+  desgloseAccesorios: Array<{ productoId: number; nombre?: string; cantidad: number; ingreso: number | null; costo: number | null; ganancia: number | null }>;
+};
+
+const MAX_CONFIRMACION_ITEMS = 30;
+
+/** Valida estrictamente la confirmación que Servicios envía con el callback. Lanza 400 si algo no cuadra. */
+export function parseConfirmacionAccesoriosStock(raw: unknown): ConfirmacionAccesoriosStock | null {
+  if (raw === undefined || raw === null) return null;
+  const invalid = () => new BadRequestException('invalid confirmacionAccesoriosStock');
+  const body = raw as any;
+  if (typeof body !== 'object' || Array.isArray(body)) throw invalid();
+  const isId = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= 2147483647;
+  const ids = body.accesoriosStockIds;
+  const breakdown = body.desgloseAccesorios;
+  if (!Array.isArray(ids) || ids.length > MAX_CONFIRMACION_ITEMS || !ids.every(isId) || new Set(ids).size !== ids.length) throw invalid();
+  if (!Array.isArray(breakdown) || breakdown.length > MAX_CONFIRMACION_ITEMS) throw invalid();
+  const money = (value: unknown) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 9999999999.99) throw invalid();
+    return Math.round(value * 100) / 100;
+  };
+  const desgloseAccesorios = breakdown.map((item: any) => {
+    if (!item || typeof item !== 'object' || !isId(item.productoId) || !Number.isSafeInteger(item.cantidad) || item.cantidad < 1 || item.cantidad > 1000000) throw invalid();
+    if (item.nombre !== undefined && item.nombre !== null && (typeof item.nombre !== 'string' || item.nombre.length > 120)) throw invalid();
+    return {
+      productoId: item.productoId as number,
+      ...(typeof item.nombre === 'string' && item.nombre.trim() ? { nombre: item.nombre.trim() } : {}),
+      cantidad: item.cantidad as number,
+      ingreso: money(item.ingreso),
+      costo: money(item.costo),
+      ganancia: money(item.ganancia),
+    };
+  });
+  return { accesoriosStockIds: ids as number[], desgloseAccesorios };
+}
 
 @Injectable()
 export class SalesSyncService implements OnModuleInit {
@@ -68,6 +109,14 @@ export class SalesSyncService implements OnModuleInit {
       // El receptor antiguo lo exige aun para anulaciones, aunque no lo usa.
       exchangeRate: Number(sale.exchange_rate || (eventType === 'sale.cancelled' ? 1 : 0)),
       soldAt: sale.sold_at ? new Date(sale.sold_at).toISOString() : new Date().toISOString(),
+      // Selección de accesorios de stock guardada con la venta. Solo viaja en el alta:
+      // Servicios confirma los marcados y libera los demás. [] = no se entrega ninguno.
+      // Accesorio suelto vendido por unidades: Servicios descuenta esa cantidad (amount es el importe total).
+      ...(eventType === 'sale.created' && Number(sale.quantity) > 1 ? { cantidad: Math.floor(Number(sale.quantity)) } : {}),
+      ...(eventType === 'sale.created' && sale.accesorios_stock_revision != null ? {
+        accesoriosStockIds: (Array.isArray(sale.accesorios_stock_ids) ? sale.accesorios_stock_ids : []).map(Number),
+        accesoriosStockRevision: Number(sale.accesorios_stock_revision),
+      } : {}),
     };
     const rows = await this.dataSource.query(
       `INSERT INTO sale_sync_events (sale_id, event_type, payload)
@@ -166,9 +215,27 @@ export class SalesSyncService implements OnModuleInit {
     return this.enqueueAndDispatch('sale.updated', sale);
   }
 
-  async updateRemoteStatus(eventId: string, remoteStatus: string) {
+  private confirmationColumns: Promise<void> | null = null;
+
+  private ensureConfirmationColumns() {
+    if (!this.confirmationColumns) {
+      this.confirmationColumns = (async () => {
+        await this.dataSource.query(`ALTER TABLE IF EXISTS sold_records ADD COLUMN IF NOT EXISTS accesorios_stock_ids jsonb NULL`);
+        await this.dataSource.query(`ALTER TABLE IF EXISTS sold_records ADD COLUMN IF NOT EXISTS accesorios_desglose jsonb NULL`);
+        await this.dataSource.query(`ALTER TABLE IF EXISTS sold_records ADD COLUMN IF NOT EXISTS accesorios_confirmados_at timestamptz NULL`);
+      })().catch((error) => {
+        this.confirmationColumns = null;
+        throw error;
+      });
+    }
+    return this.confirmationColumns;
+  }
+
+  async updateRemoteStatus(eventId: string, remoteStatus: string, rawConfirmation?: unknown) {
     const allowed = new Set(['pending_confirmation', 'confirmed', 'rejected', 'pending_cancellation_confirmation', 'cancelled']);
     if (!allowed.has(remoteStatus)) throw new BadRequestException('invalid status');
+    // Validación estricta antes de cualquier escritura. Solo cuenta junto a 'confirmed'.
+    const confirmation = parseConfirmacionAccesoriosStock(rawConfirmation);
     await this.ensureTable();
     const result = await this.dataSource.query(
       `UPDATE sale_sync_events
@@ -178,7 +245,7 @@ export class SalesSyncService implements OnModuleInit {
           AND (remote_status IS NULL OR remote_status = $2 OR remote_status NOT IN ('confirmed', 'rejected', 'cancelled'))
           AND ((event_type = 'sale.created' AND $2 IN ('pending_confirmation', 'confirmed', 'rejected'))
             OR (event_type = 'sale.cancelled' AND $2 IN ('pending_cancellation_confirmation', 'cancelled', 'rejected')))
-        RETURNING id`,
+        RETURNING id, sale_id, event_type`,
       [eventId, remoteStatus],
     );
     // TypeORM/pg devuelve [filas, cantidad] para UPDATE ... RETURNING.
@@ -187,6 +254,17 @@ export class SalesSyncService implements OnModuleInit {
       const found = await this.dataSource.query(`SELECT id FROM sale_sync_events WHERE id = $1`, [eventId]);
       if (!found.length) throw new NotFoundException('sync event not found');
       throw new ConflictException('Invalid remote status transition');
+    }
+    // Lo que Servicios entregó realmente prevalece sobre lo enviado (se pudo corregir allí).
+    // También en un reenvío idempotente de 'confirmed': el último valor gana.
+    if (confirmation && remoteStatus === 'confirmed' && rows[0].event_type === 'sale.created') {
+      await this.ensureConfirmationColumns();
+      await this.dataSource.query(
+        `UPDATE sold_records
+            SET accesorios_stock_ids = $2::jsonb, accesorios_desglose = $3::jsonb, accesorios_confirmados_at = now()
+          WHERE id = $1`,
+        [rows[0].sale_id, JSON.stringify(confirmation.accesoriosStockIds), JSON.stringify(confirmation.desgloseAccesorios)],
+      );
     }
     return { ok: true, status: remoteStatus };
   }

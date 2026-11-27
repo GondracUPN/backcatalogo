@@ -44,6 +44,14 @@ export class StagedProduct {
   @Column({ type: 'text', nullable: true })
   keyboard_layout!: string | null;
 
+  /** Accesorios de stock reservados en Servicios para esta unidad: [{ productoId, nombre }]. */
+  @Column({ type: 'jsonb', default: () => "'[]'::jsonb" })
+  accesorios_stock!: Array<{ productoId: number; nombre: string; costoCompraUnitario?: number | null }>;
+
+  /** Revisión de Servicios aplicada; NULL = Servicios aún no informó accesorios de stock. */
+  @Column({ type: 'int', nullable: true })
+  accesorios_stock_revision!: number | null;
+
   @Column({ type: 'text', nullable: true })
   variant_group!: string | null;
 
