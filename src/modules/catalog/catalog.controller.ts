@@ -10,6 +10,9 @@ import { parseRowNotes, publicNotes, publicProduct, publicStaged } from '../../u
 import { applyReservedQty, reservedQtyByProduct } from '../../utils/stock-reservations';
 import { normalizeAppleTitle, normalizeColorName } from '../../utils/display-names';
 import { AVAILABILITY_LABEL, PublicAvailability, familyKey, isSellable, publicAvailability } from '../../utils/catalog-family';
+import { publicSellerContacts, PublicSellerContact } from '../sellers/seller-profiles.store';
+
+type PublicSeller = PublicSellerContact;
 
 type HydratedRow = { pub: CatalogPublic; product?: CatalogProduct; staged?: StagedProduct; availability: PublicAvailability };
 
@@ -20,6 +23,14 @@ function publicCategoryGroup(value: unknown) {
 
 @Controller('catalog')
 export class CatalogController {
+  // WhatsApp del vendedor externo dueño de cada ficha, resuelto al hidratar (las fichas son objetos de cada petición).
+  private sellerByStaged = new WeakMap<StagedProduct, PublicSeller>();
+
+  /** Contacto público del vendedor externo de la ficha; null = Macsomenos (WhatsApp de la tienda). */
+  private sellerFor(staged: StagedProduct | null | undefined): PublicSeller | null {
+    return staged ? this.sellerByStaged.get(staged) || null : null;
+  }
+
   constructor(
     @InjectRepository(CatalogPublic) private publicRepo: Repository<CatalogPublic>,
     @InjectRepository(CatalogProduct) private productRepo: Repository<CatalogProduct>,
@@ -201,6 +212,7 @@ export class CatalogController {
       detailCount: detailImages.length,
       hasConditionDetails: Boolean(conditionDescription || detailImages.length),
       includes: includesDisplay || null,
+      seller: this.sellerFor(staged),
     };
   }
 
@@ -231,6 +243,12 @@ export class CatalogController {
     applyReservedQty(products, reserved);
     const productById = new Map(products.map((product) => [product.id, product] as const));
 
+    // Solo datos públicos (número, plantilla y punto de recojo), nunca ids ni usuarios.
+    const contacts = await publicSellerContacts(this.productRepo.manager, [...stagedBySku, ...stagedByPid].map((row) => row.owner_user_id));
+    for (const row of [...stagedBySku, ...stagedByPid]) {
+      const contact = row.owner_user_id === null || row.owner_user_id === undefined ? undefined : contacts.get(Number(row.owner_user_id));
+      if (contact) this.sellerByStaged.set(row, contact);
+    }
     const stagedBySkuMap = new Map(stagedBySku.map((row) => [row.sku, row] as const));
     const stagedByPidMap = new Map(stagedByPid.map((row) => [row.source_id, row] as const));
 
@@ -296,6 +314,7 @@ export class CatalogController {
           images: Array.isArray(p.images) ? p.images : [],
           product: this.publicProduct(product || null),
           staged: this.publicStaged(staged || null),
+          seller: this.sellerFor(staged),
           availability,
         };
       })
@@ -454,6 +473,7 @@ export class CatalogController {
         availabilityLabel: AVAILABILITY_LABEL[availability],
         familyKey: ownKey || null,
         variants,
+        seller: this.sellerFor(staged),
       },
     };
   }

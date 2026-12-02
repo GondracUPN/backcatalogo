@@ -33,14 +33,15 @@ export class AuthService {
     return user;
   }
 
-  signToken(payload: { sub: number; username: string; role: string; canViewServiceInventory?: boolean }) {
+  /** parentUserId: cuenta creada por un vendedor externo para su equipo (trabaja sobre el inventario de ese vendedor). */
+  signToken(payload: { sub: number; username: string; role: string; canViewServiceInventory?: boolean; parentUserId?: number | null }) {
     return jwt.sign(payload, this.jwtSecret(), { expiresIn: '7d' });
   }
 
   verifyToken(token: string) {
     const payload = jwt.verify(token, this.jwtSecret());
     if (typeof payload === 'string') throw new UnauthorizedException('Invalid token');
-    const typed = payload as JwtPayload & { sub?: number | string; username?: string; role?: string; canViewServiceInventory?: boolean };
+    const typed = payload as JwtPayload & { sub?: number | string; username?: string; role?: string; canViewServiceInventory?: boolean; parentUserId?: number | string | null };
     if (typed.sub === undefined || !typed.username || !typed.role) {
       throw new UnauthorizedException('Invalid token payload');
     }
@@ -49,6 +50,7 @@ export class AuthService {
       username: String(typed.username),
       role: String(typed.role),
       canViewServiceInventory: Boolean(typed.canViewServiceInventory),
+      parentUserId: typed.parentUserId === undefined || typed.parentUserId === null || typed.parentUserId === '' ? null : Number(typed.parentUserId),
     };
   }
 }

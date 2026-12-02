@@ -57,6 +57,8 @@ function pure() {
   for (const part of ['MAÑANA', '15:30', 'Ana', 'Número: 987654321', 'Producto: MacBook Air M2', 'SKU: MS-123', 'Nota: Trae DNI', 'https://x.test/panel']) assert.ok(tomorrow.includes(part), part);
   const today = reminderMessage('same_day', { ...base, customer_name: null, customer_contact: '@ana.mac', sku: null, note: null }, 'u');
   for (const part of ['HOY', 'Usuario WhatsApp: @ana.mac', 'SKU: -', 'Producto: MacBook Air M2']) assert.ok(today.includes(part), part);
+  assert.ok(reminderMessage('same_day', { ...base, appointment_type: 'entrega', delivery_location: 'Miraflores, Av. Larco 123' }, 'u').includes('Tipo: Entrega en Miraflores, Av. Larco 123'));
+  assert.ok(reminderMessage('same_day', { ...base, appointment_type: 'almacen' }, 'u').includes('Tipo: Cita en almacén'));
 }
 
 async function main() {
@@ -118,6 +120,21 @@ async function main() {
     const withUser = await service.create(admin, { ...input, customerContact: '@Ana.Mac' });
     assert.equal(withUser.customer_contact, '@ana.mac');
     assert.equal(created.owner_user_id, null);
+
+    // Tipo de cita: almacén por defecto; entrega exige lugar; al volver a almacén se descarta el lugar.
+    assert.equal(created.appointment_type, 'almacen');
+    assert.equal(created.delivery_location, null);
+    await assert.rejects(() => service.create(admin, { ...input, appointmentType: 'otro' }), /tipo de cita/);
+    await assert.rejects(() => service.create(admin, { ...input, appointmentType: 'entrega', deliveryLocation: ' ' }), /lugar de entrega/);
+    const delivery = await service.create(admin, { ...input, appointmentType: 'entrega', deliveryLocation: 'Miraflores, Av. Larco 123' });
+    assert.equal(delivery.appointment_type, 'entrega');
+    assert.equal(delivery.delivery_location, 'Miraflores, Av. Larco 123');
+    const relocated = await service.update(admin, delivery.id, { deliveryLocation: 'San Isidro' });
+    assert.equal(relocated.delivery_location, 'San Isidro');
+    const backToStore = await service.update(admin, delivery.id, { appointmentType: 'almacen' });
+    assert.equal(backToStore.appointment_type, 'almacen');
+    assert.equal(backToStore.delivery_location, null);
+    await pg.query('DELETE FROM appointments WHERE id = $1', [delivery.id]); // no altera los conteos siguientes
 
     // Alcance por dueño.
     const mine = await service.create(seller, input);

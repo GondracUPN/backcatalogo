@@ -4,7 +4,7 @@ import { accessoryFields } from '../../utils/accessory-fields';
 import { carryCompatibilityNotes, withoutCompatibilityNotes } from '../../utils/accessory-compatibility';
 import { BadRequestException, ConflictException, ForbiddenException, Body, Controller, Get, Headers, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, ILike, In, IsNull, Not } from 'typeorm';
+import { EntityManager, Repository, ILike, In, IsNull, Not } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { StagedProduct } from '../../entities/staged-product.entity';
 import { CatalogPublic } from '../../entities/catalog-public.entity';
@@ -16,10 +16,20 @@ import { getAllowedIphoneModelsByNumber, ProductVersionConfig, validateProductBe
 import { SalesSyncService } from './sales-sync.service';
 import { PurchaseRequestsService } from '../purchase-requests/purchase-requests.service';
 import { runOnce } from '../../utils/run-once';
-import { requireRole } from '../../utils/staff-auth';
+import { canDeleteDirectly, ownerUserIdForStaff, requireRole, sellerKind } from '../../utils/staff-auth';
 import { frequentSalePlaces, normalizeSaleLocation } from '../../utils/sale-place';
-import { scopeForStaff } from '../../utils/sales-scope';
+import { assertStoreOwner, canSeeCostsOf, scopeForStaff } from '../../utils/sales-scope';
 import { requireSyncSecret } from '../../utils/shared-secret';
+import { nextSellerSkuNumber, normalizeSkuNumber, safeSellerProfile } from '../sellers/seller-profiles.store';
+import { parsePurchaseCost, saleCostAmount, sellerUnitCost, withSellerCost } from '../sellers/seller-cost';
+import { claimDeleteRequest, createDeleteRequest, DeleteAction, finishDeleteRequest, listDeleteRequests, loadDeleteRequest, releaseDeleteRequest, resolveDeleteRequest } from '../sellers/delete-requests.store';
+import {
+  activeReservationMessage, attachReservations, claimUnitsForPublish, closeReservationOnSale, ensureReservationsTable,
+  restoreReservationOfSale, ReservationBlockedError, reservationPublishBlock,
+} from '../reservations/reservations.store';
+
+/** Repositorios con los que se escribe una publicación (transaccionales cuando hay unidades que reclamar). */
+type PublishTx = { publicRepo: Repository<CatalogPublic>; stagedRepo: Repository<StagedProduct>; query: (sql: string, params?: unknown[]) => Promise<any> };
 
 const SALE_TYPES = new Set(['PREVENTA', 'VENTA_SIMPLE', 'PROMOCION', 'OFERTA']);
 const INCLUDES_VALUES = new Set(['Caja + Cubo + Cable', 'Caja + Cubo', 'Caja + Cable', 'Cubo + Cable', 'Caja sola', 'Cubo solo', 'Cable solo', 'Solo Cable', 'Ninguno', 'Otros']);
@@ -110,10 +120,6 @@ function slugify(value: unknown) {
     .replace(/(^-|-$)/g, '');
 }
 
-function truthyQuery(value: unknown) {
-  return ['1', 'true', 'yes', 'si', 'sí', 'on'].includes(String(value || '').toLowerCase());
-}
-
 function parseNotes(value: unknown) {
   try {
     return typeof value === 'string' ? JSON.parse(value) : value || {};
@@ -153,7 +159,6 @@ function stripCostFromNotes(notes: unknown) {
 export function withoutCost<T>(row: T): T {
   const record = row as any;
   if (!record || typeof record !== 'object') return row;
-  if (record.owner_user_id !== null && record.owner_user_id !== undefined) return row;
   const safe = { ...record, notes: stripCostFromNotes(record.notes) };
   if (Array.isArray(record.accesorios_stock)) {
     safe.accesorios_stock = record.accesorios_stock.map((item: any) => {
@@ -163,6 +168,13 @@ export function withoutCost<T>(row: T): T {
     });
   }
   return safe;
+}
+
+/** Cada tienda ve solo sus costos: Macsomenos (admin) los suyos; un vendedor externo y su equipo, los de su tienda. */
+function costsFor<T>(staff: any, row: T): T {
+  const record = row as any;
+  if (!record || typeof record !== 'object') return row;
+  return canSeeCostsOf(staff, record.owner_user_id) ? row : withoutCost(row);
 }
 
 /**
@@ -314,13 +326,29 @@ export class AdminController {
   private assertStagedAccess(staff: any, staged: StagedProduct) {
     const expected = this.ownerUserIdForStaff(staff);
     const actual = staged.owner_user_id === null || staged.owner_user_id === undefined ? null : Number(staged.owner_user_id);
-    if (actual !== expected) throw new UnauthorizedException();
+    if (actual !== expected) throw new ForbiddenException();
+  }
+
+  /** Ejecuta la escritura de publicación tras reclamar las unidades frente a reservas (ver claimUnitsForPublish). */
+  private async inPublishClaim<T>(stagedIds: string[], write: (tx: PublishTx) => Promise<T>): Promise<T> {
+    // Sin identificadores de unidad válidos no hay reservas que reclamar.
+    if (!stagedIds.some((value) => /^[0-9a-f-]{36}$/i.test(String(value)))) {
+      return write({ publicRepo: this.publicRepo, stagedRepo: this.stagedRepo, query: (sql, params) => this.publicRepo.manager.query(sql, params) });
+    }
+    await ensureReservationsTable(this.productRepo.manager);
+    try {
+      return await this.productRepo.manager.transaction(async (mgr: EntityManager) => {
+        await claimUnitsForPublish(mgr, stagedIds);
+        return write({ publicRepo: mgr.getRepository(CatalogPublic), stagedRepo: mgr.getRepository(StagedProduct), query: (sql, params) => mgr.query(sql, params) });
+      });
+    } catch (error) {
+      if (error instanceof ReservationBlockedError) throw new BadRequestException(error.message);
+      throw error;
+    }
   }
 
   private ownerUserIdForStaff(staff: any): number | null {
-    return String(staff?.role || '').toUpperCase() === 'VENDEDOR' && !staff?.canViewServiceInventory
-      ? Number(staff.sub)
-      : null;
+    return ownerUserIdForStaff(staff);
   }
 
   private ownerUserIdForRecord(record: any): number | null {
@@ -332,7 +360,7 @@ export class AdminController {
   private assertOwnedRecord(staff: any, record: any) {
     const expected = this.ownerUserIdForStaff(staff);
     const actual = this.ownerUserIdForRecord(record);
-    if (actual !== expected) throw new UnauthorizedException();
+    if (actual !== expected) throw new ForbiddenException();
   }
 
   /**
@@ -407,6 +435,8 @@ export class AdminController {
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS quantity integer NOT NULL DEFAULT 1`);
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_desglose jsonb NULL`);
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_confirmados_at timestamptz NULL`);
+        // Costo de la venta (vendedor externo): se copia del costo de la unidad al vender, para la ganancia.
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS cost_amount numeric(14,2) NULL`);
       })().catch((error) => {
         this.soldRecordsReady = null;
         throw error;
@@ -501,48 +531,12 @@ export class AdminController {
     @Query('status') status?: string,
     @Query('page') page = '1',
     @Query('pageSize') pageSize = '20',
-    @Query('pawnMode') pawnMode?: string,
-    @Query('soloTiendasPawn') soloTiendasPawn?: string,
-    @Query('savedPawnOnly') savedPawnOnly?: string,
   ) {
     const staff = this.requireStaff(authHeader);
     const privateSellerInventory = String(staff.role || '').toUpperCase() === 'VENDEDOR' && !staff.canViewServiceInventory;
     const visibleOwnerUserId = this.ownerUserIdForStaff(staff);
-    const shouldSyncPawnStores = pawnMode === 'sync' || truthyQuery(soloTiendasPawn);
-    const shouldReadSavedPawnOnly = pawnMode === 'saved' || truthyQuery(savedPawnOnly);
-    if (!shouldReadSavedPawnOnly && !privateSellerInventory) {
-      if (shouldSyncPawnStores) {
-        // Búsqueda explícita de tiendas pawn: el usuario espera ver el resultado.
-        const result: any = await this.pullSync.syncStaged({ includeExtraSearches: true });
-        if (result && result.ok === false) console.warn(`[admin/staged] sync pawn: ${result.reason || 'failed'}`);
-      } else {
-        // La sincronización general ya no bloquea la carga del panel ni cada guardado.
-        this.pullSync.triggerStagedSync?.();
-      }
-    }
-
-    if (shouldReadSavedPawnOnly) {
-      const preview = await this.pullSync.previewStagedPawnSearch();
-      let items = preview.items || [];
-      if (q) {
-        const qLower = String(q).toLowerCase();
-        items = items.filter((item: any) => String(item?.title || '').toLowerCase().includes(qLower));
-      }
-      if (status) {
-        items = items.filter((item: any) => String(item?.status || '') === String(status));
-      } else {
-        const hiddenFromInventory = new Set(['published', 'hidden', 'sold']);
-        items = items.filter((item: any) => !hiddenFromInventory.has(String(item?.status || '').toLowerCase()));
-      }
-      const total = items.length;
-      const allRows = ['all', 'todos', '0', '-1'].includes(String(pageSize).toLowerCase());
-      if (!allRows) {
-        const take = Math.min(100, Math.max(1, parseInt(String(pageSize))));
-        const safePage = Math.max(1, parseInt(String(page)));
-        items = items.slice((safePage - 1) * take, safePage * take);
-      }
-      return { items: isAdminStaff(staff) ? items : items.map(withoutCost), total };
-    }
+    // La sincronización general ya no bloquea la carga del panel ni cada guardado.
+    if (!privateSellerInventory) this.pullSync.triggerStagedSync?.();
 
     const where: any = {};
     if (q) {
@@ -560,8 +554,9 @@ export class AdminController {
         const take = Math.min(100, Math.max(1, parseInt(String(pageSize))));
         query.take(take).skip((Math.max(1, parseInt(String(page))) - 1) * take);
       }
-      const [items, total] = await query.getManyAndCount();
-      return { items: isAdminStaff(staff) ? items : items.map(withoutCost), total };
+      const [found, total] = await query.getManyAndCount();
+      const items = await attachReservations(this.productRepo.manager, found);
+      return { items: items.map((row) => costsFor(staff, row)), total };
     }
     if (status) where.status = status;
     else where.status = Not(In(['published', 'hidden', 'sold'] as any) as any);
@@ -574,8 +569,10 @@ export class AdminController {
       options.take = take;
       options.skip = skip;
     }
-    const [items, total] = await this.stagedRepo.findAndCount(options);
-    return { items: isAdminStaff(staff) ? items : items.map(withoutCost), total };
+    const [found, total] = await this.stagedRepo.findAndCount(options);
+    // Cada unidad lleva su reserva activa (o null): el inventario cambia sus botones si está reservada.
+    const items = await attachReservations(this.productRepo.manager, found);
+    return { items: items.map((row) => costsFor(staff, row)), total };
   }
 
   @Get('sync/status')
@@ -602,17 +599,19 @@ export class AdminController {
     const saleType = SALE_TYPES.has(rawSaleType) ? rawSaleType : 'PREVENTA';
     const title = String(body?.title || 'Preventa').trim() || 'Preventa';
 
-    const requestedSku = manualSkuForSaleType(body?.sku, saleType);
-    let sku = requestedSku;
-    for (let tries = 0; tries < 10; tries += 1) {
-      const existingProduct = await this.productRepo.findOne({ where: { sku } });
-      const existingStaged = await this.stagedRepo.findOne({ where: { sku } });
-      if (!existingProduct && !existingStaged) break;
-      if (body?.sku) throw new BadRequestException('SKU ya existe');
-      sku = manualSkuForSaleType('', saleType);
-      if (tries === 9) throw new BadRequestException('SKU no disponible');
+    const ownerUserId = this.ownerUserIdForStaff(staff);
+    // Vendedor externo con código propio: SKU «CODIGO-número» (el número que ponga o el siguiente libre).
+    const sellerPrefix = ownerUserId !== null && category !== 'accesorios'
+      ? (await safeSellerProfile(this.productRepo.manager, ownerUserId))?.sku_prefix || null
+      : null;
+    let sellerSkuNumber: string | null = null;
+    if (sellerPrefix) {
+      try {
+        sellerSkuNumber = normalizeSkuNumber(body?.sku, sellerPrefix);
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'SKU no válido');
+      }
     }
-
     // La lista manual solo entra por el campo saneado modelosCompatibles; la de Servicios, solo por snapshot.
     const incomingNotes = typeof body?.notes === 'string' ? withoutCompatibilityNotes(parseNotes(body.notes)) : null;
     const accessory = category === 'accesorios' ? accessoryFields(body, incomingNotes || {}) : {};
@@ -623,7 +622,7 @@ export class AdminController {
     }
     const created = this.stagedRepo.create({
       source_id: randomUUID(),
-      sku,
+      sku: '',
       title,
       price: String(Number(body?.price || 0) || 0),
       stock: category === 'accesorios' ? Number(body?.stock ?? 1) : Math.max(1, Number(body?.stock || 1) || 1),
@@ -634,10 +633,32 @@ export class AdminController {
       notes: incomingNotes ? JSON.stringify(incomingNotes) : null,
       sale_type: saleType,
       ...accessory,
-      owner_user_id: String(staff.role || '').toUpperCase() === 'VENDEDOR' && !staff.canViewServiceInventory ? Number(staff.sub) : null,
+      owner_user_id: ownerUserId,
     });
-
-    const item = await this.stagedRepo.save(created);
+    const explicitSku = sellerPrefix ? Boolean(sellerSkuNumber) : Boolean(body?.sku);
+    // Comprobar y guardar el SKU bajo un candado: dos altas simultáneas no pueden quedarse con el mismo número.
+    const persist = async (staged: Repository<StagedProduct>, products: Repository<CatalogProduct>, db: { query: (sql: string, params?: unknown[]) => Promise<any> }) => {
+      const skuFor = async (attempt: number) => sellerPrefix
+        ? `${sellerPrefix}-${sellerSkuNumber ?? (await nextSellerSkuNumber(db, sellerPrefix, attempt))}`
+        : manualSkuForSaleType(attempt === 0 ? body?.sku : '', saleType);
+      let sku = await skuFor(0);
+      for (let tries = 0; tries < 10; tries += 1) {
+        const existingProduct = await products.findOne({ where: { sku } });
+        const existingStaged = await staged.findOne({ where: { sku } });
+        if (!existingProduct && !existingStaged) break;
+        if (explicitSku) throw new BadRequestException('SKU ya existe');
+        sku = await skuFor(tries + 1);
+        if (tries === 9) throw new BadRequestException('SKU no disponible');
+      }
+      return staged.save({ ...created, sku });
+    };
+    const manager: any = this.stagedRepo.manager;
+    const item = typeof manager?.transaction === 'function'
+      ? await manager.transaction(async (mgr: EntityManager) => {
+        await mgr.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['staged-manual-sku']);
+        return persist(mgr.getRepository(StagedProduct), mgr.getRepository(CatalogProduct), mgr);
+      })
+      : await persist(this.stagedRepo, this.productRepo, this.productRepo.manager);
     return { ok: true, item };
   }
 
@@ -704,7 +725,7 @@ export class AdminController {
       if (!String(patch.title ?? staged.title ?? '').trim()) throw new BadRequestException('Título requerido');
       const price = Number(patch.price ?? staged.price);
       if (!Number.isFinite(price) || price <= 0) throw new BadRequestException('Precio inválido');
-      if (body.accessoryCosts !== undefined && !isAdminStaff(staff) && staged.owner_user_id == null) {
+      if (body.accessoryCosts !== undefined && !canSeeCostsOf(staff, staged.owner_user_id)) {
         throw new ForbiddenException('Sin permiso para editar costos');
       }
       if ('notes' in patch) patch.notes = JSON.stringify(carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(staged.notes), { sku: staged.sku }));
@@ -792,6 +813,37 @@ export class AdminController {
       patch.min_offer_price = null;
     }
 
+    // Precio de costo de un producto de tienda (vendedor externo): solo lo registra esa tienda (el vendedor
+    // o su equipo, vinculado a él) y solo con el campo purchaseCost. Guardar las notas sin ese campo deja el
+    // costo como estaba: no se puede poner ni borrar un costo «colándolo» en las notas.
+    const accessoryRow = category === 'accesorios';
+    let sellerCost: number | null | undefined;
+    let backfillSales: ((db: { query: (sql: string, params?: unknown[]) => Promise<any> }) => Promise<unknown>) | null = null;
+    if (body && Object.prototype.hasOwnProperty.call(body, 'purchaseCost')) {
+      const kind = sellerKind(staff);
+      if (staged.owner_user_id == null || (kind !== 'external' && kind !== 'team') || !canSeeCostsOf(staff, staged.owner_user_id)) {
+        throw new ForbiddenException('Solo la tienda dueña del producto registra su precio de costo');
+      }
+      sellerCost = parsePurchaseCost(body.purchaseCost);
+      if (sellerCost !== null) {
+        // Ventas ya registradas de esta unidad (desde que existe) que aún no tenían costo: se completan con este,
+        // en la misma transacción que guarda el costo.
+        await this.ensureSoldRecordsTable();
+        const cost = sellerCost;
+        backfillSales = (db) => db.query(
+          `UPDATE sold_records SET cost_amount = round($1::numeric * GREATEST(quantity, 1), 2)
+            WHERE owner_user_id = $2 AND LOWER(COALESCE(sku, '')) = LOWER($3) AND COALESCE(sku, '') <> ''
+              AND cost_amount IS NULL AND sold_at >= COALESCE($4::timestamptz, '-infinity'::timestamptz)`,
+          [cost, Number(staged.owner_user_id), staged.sku || '', staged.created_at ?? null],
+        );
+      }
+    } else if (staged.owner_user_id != null && 'notes' in patch && body.accessoryCosts === undefined) {
+      sellerCost = sellerUnitCost(staged.notes, accessoryRow);
+    }
+    if (sellerCost !== undefined) {
+      patch.notes = JSON.stringify(withSellerCost(parseNotes(patch.notes ?? staged.notes), sellerCost, accessoryRow));
+    }
+
     if (!isAdminStaff(staff) && 'notes' in patch && staged.owner_user_id == null) {
       // El vendedor recibió las notas sin costo; no debe borrarlo al guardar.
       patch.notes = preserveCostInNotes(patch.notes, staged.notes);
@@ -805,26 +857,70 @@ export class AdminController {
         if (fresh) {
           let next = carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(fresh.notes), { sku: fresh.sku, manualFromIncoming: body.modelosCompatibles !== undefined });
           if (!isAdminStaff(staff) && fresh.owner_user_id == null) next = parseNotes(preserveCostInNotes(next, fresh.notes));
+          // Lo guardado no debe pisar el costo decidido arriba para un producto de tienda.
+          if (sellerCost !== undefined) next = withSellerCost(next, sellerCost, true);
           patch.notes = JSON.stringify(next);
         }
         await em.getRepository(StagedProduct).update({ id }, patch);
+        if (backfillSales) await backfillSales(em);
+      });
+      return { ok: true };
+    }
+    const txManager: any = this.stagedRepo.manager;
+    if (backfillSales && typeof txManager?.transaction === 'function') {
+      const backfill = backfillSales;
+      await txManager.transaction(async (em: EntityManager) => {
+        await em.getRepository(StagedProduct).update({ id }, patch);
+        await backfill(em);
       });
       return { ok: true };
     }
     await this.stagedRepo.update({ id }, patch);
+    if (backfillSales) await backfillSales(this.productRepo.manager);
     return { ok: true };
   }
 
   @Post('staged/:id/delete')
-  async deleteStaged(@Headers('authorization') authHeader: string, @Param('id') id: string) {
-    this.requireAdmin(authHeader);
+  async deleteStaged(@Headers('authorization') authHeader: string, @Param('id') id: string, @Body() body?: any) {
+    const staff = this.requireStaff(authHeader);
     const staged = await this.stagedRepo.findOne({ where: { id } });
     if (!staged) throw new BadRequestException('not found');
+    // El admin borra cualquier ficha; un vendedor, solo las de su ámbito.
+    if (sellerKind(staff) !== 'admin') this.assertStagedAccess(staff, staged);
+    this.assertDeletableStaged(staged);
+    const reservedMessage = await activeReservationMessage(this.productRepo.manager, id);
+    if (reservedMessage) throw new BadRequestException(reservedMessage);
+    if (!canDeleteDirectly(staff)) {
+      // Afiliado o cuenta de equipo: no borra; pide la eliminación a quien la aprueba.
+      return this.requestDeletion(staff, { action: 'delete', stagedId: staged.id, sku: staged.sku, title: staged.title || staged.sku || 'Producto', reason: body?.reason });
+    }
+    return this.performDeleteStaged(staged);
+  }
+
+  private assertDeletableStaged(staged: StagedProduct) {
     if (String(staged.status || '').toLowerCase() === 'published') {
       throw new BadRequestException('cannot delete published staged');
     }
+  }
+
+  private async requestDeletion(staff: any, input: { action: DeleteAction; stagedId?: string | null; productId?: string | null; sku?: string | null; title: string; reason?: unknown }) {
+    const ownerUserId = this.ownerUserIdForStaff(staff);
+    const { request, created } = await createDeleteRequest(this.productRepo.manager, {
+      ...input,
+      reason: input.reason ? String(input.reason) : null,
+      ownerUserId,
+      requestedBy: Number(staff.sub) || null,
+      requestedByName: staff.username || null,
+    });
+    return { ok: true, requested: true, alreadyRequested: !created, approver: ownerUserId === null ? 'admin' : 'seller', request };
+  }
+
+  /** Elimina la ficha del inventario (accesorios: se retiran de Servicios y se ocultan). */
+  private async performDeleteStaged(staged: StagedProduct) {
+    const id = staged.id;
     if (staged.category === 'accesorios') {
-      await withdrawAccessoryFromServices(staged.sku);
+      // Solo los accesorios de Macsomenos viven también en Servicios.
+      if (this.ownerUserIdForRecord(staged) === null) await withdrawAccessoryFromServices(staged.sku);
       await this.stagedRepo.update({ id }, { status: 'hidden' as any, stock: 0 });
       const product = await this.productRepo.findOne({ where: { sku: staged.sku } });
       if (product) {
@@ -833,8 +929,75 @@ export class AdminController {
       }
       return { ok: true };
     }
+    const manager: any = this.stagedRepo.manager;
+    if (typeof manager?.transaction === 'function') {
+      await manager.transaction(async (mgr: EntityManager) => {
+        await this.lockStagedForChange(mgr, id, 'delete');
+        await mgr.getRepository(StagedProduct).delete({ id });
+      });
+      return { ok: true };
+    }
     await this.stagedRepo.delete({ id });
     return { ok: true };
+  }
+
+  /** Solicitudes de eliminar/despublicar que aprueba quien llama: el admin (Macsomenos) o el vendedor externo (su equipo). */
+  @Get('delete-requests')
+  async listDeleteRequestsForApprover(@Headers('authorization') authHeader: string, @Query('status') status?: string) {
+    const staff = this.requireStaff(authHeader);
+    const scope = this.approverScope(staff);
+    const view = ['pending', 'approved', 'rejected'].includes(String(status)) ? String(status) : 'pending';
+    return { items: await listDeleteRequests(this.productRepo.manager, scope, view) };
+  }
+
+  @Post('delete-requests/:id/approve')
+  async approveDeleteRequest(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const staff = this.requireStaff(authHeader);
+    const scope = this.approverScope(staff);
+    const request = await loadDeleteRequest(this.productRepo.manager, id, scope);
+    if (!request) throw new BadRequestException('Solicitud no encontrada.');
+    // Se reserva antes de actuar: un rechazo simultáneo ya no puede cerrarla mientras se borra.
+    if (!(await claimDeleteRequest(this.productRepo.manager, request.id))) throw new BadRequestException('La solicitud ya fue resuelta.');
+    try {
+      if (request.action === 'delete') {
+        const staged = await this.stagedRepo.findOne({ where: { id: request.staged_id } });
+        if (staged) {
+          // Se vuelve a comprobar todo: la ficha pudo publicarse o reservarse después de la solicitud.
+          if (this.ownerUserIdForRecord(staged) !== scope) throw new ForbiddenException();
+          this.assertDeletableStaged(staged);
+          const reservedMessage = await activeReservationMessage(this.productRepo.manager, staged.id);
+          if (reservedMessage) throw new BadRequestException(reservedMessage);
+          await this.performDeleteStaged(staged);
+        }
+      } else {
+        // También se revalida: el equipo pudo venderse, reservarse o retirarse mientras esperaba.
+        await this.performUnpublish(request.product_id, { strict: true, ownerUserId: scope });
+      }
+    } catch (error) {
+      await releaseDeleteRequest(this.productRepo.manager, request.id);
+      throw error;
+    }
+    await finishDeleteRequest(this.productRepo.manager, request.id, Number(staff.sub) || null);
+    return { ok: true };
+  }
+
+  @Post('delete-requests/:id/reject')
+  async rejectDeleteRequest(@Headers('authorization') authHeader: string, @Param('id') id: string) {
+    const staff = this.requireStaff(authHeader);
+    const request = await loadDeleteRequest(this.productRepo.manager, id, this.approverScope(staff));
+    if (!request) throw new BadRequestException('Solicitud no encontrada.');
+    if (!(await resolveDeleteRequest(this.productRepo.manager, request.id, 'rejected', Number(staff.sub) || null))) {
+      throw new BadRequestException('La solicitud ya fue resuelta.');
+    }
+    return { ok: true };
+  }
+
+  /** null = el admin aprueba lo de Macsomenos; número = el vendedor externo aprueba lo de su equipo. */
+  private approverScope(staff: any): number | null {
+    const kind = sellerKind(staff);
+    if (kind === 'admin') return null;
+    if (kind === 'external') return Number(staff.sub);
+    throw new ForbiddenException('Solo el administrador o el vendedor dueño aprueban eliminaciones.');
   }
 
   @Post('staged/:id/sold')
@@ -878,10 +1041,11 @@ export class AdminController {
     const photoUrl = clientPhotoUrl(body?.clientPhotoUrl);
     const productImageUrl = primaryImage(staged.images);
     const customerKindRaw = String(body?.customerKind || '').trim();
-    const customerKind = ['tranquilo', 'regateador'].includes(customerKindRaw) ? customerKindRaw : 'tranquilo';
+    const customerKind = ['tranquilo', 'medio', 'regateador'].includes(customerKindRaw) ? customerKindRaw : 'tranquilo';
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
     const saleLocation = salePlaceType === 'otro' ? (normalizeSaleLocation(body?.saleLocation) || null) : null;
+    if (salePlaceType === 'almacen' && staged.owner_user_id != null) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
     // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
     const accesoriosStock = this.accesoriosStockSelection(staged, body);
     if (accessoryUnit) {
@@ -902,6 +1066,7 @@ export class AdminController {
 
     await this.ensureSoldRecordsTable();
     await this.ensurePossibleClientsTable();
+    await ensureReservationsTable(this.productRepo.manager);
     let createdSale: any = null;
     await this.productRepo.manager.transaction(async (mgr) => {
       if (accessoryUnit) {
@@ -924,11 +1089,13 @@ export class AdminController {
         );
       }
       const saleRows = await mgr.query(
-        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17) RETURNING *`,
-        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity],
+        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18) RETURNING *`,
+        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(staged, quantity)],
       );
       createdSale = saleRows[0];
+      // El cliente pagó: la reserva activa de la unidad queda cerrada como pagada.
+      if (!accessoryUnit) await closeReservationOnSale(mgr, id, createdSale?.id, customerPhone);
       await mgr.query(
         `INSERT INTO possible_clients (
           source_request_id, cart_id, request_type, product_id, product_title, product_color, product_price,
@@ -966,6 +1133,10 @@ export class AdminController {
     const staged = await this.stagedRepo.findOne({ where: { id } });
     if (!staged) throw new BadRequestException('not found');
     this.assertStagedAccess(staff, staged);
+    // Reserva vigente: no se publica. Reserva atrasada: se libera al publicar (al final, si todo sale bien).
+    const reservedIds = [id, ...(Array.isArray(body?.mergeStagedIds) ? body.mergeStagedIds.map((value: unknown) => String(value || '').trim()) : [])];
+    const reservationBlock = await reservationPublishBlock(this.productRepo.manager, reservedIds);
+    if (reservationBlock) throw new BadRequestException(reservationBlock);
     const saleType = String(staged.sale_type || '').toUpperCase();
     await this.ensureCartAvailable();
     const versionConfig = await this.loadProductVersionConfig();
@@ -1034,20 +1205,24 @@ export class AdminController {
       slug = `${baseSlug}-${tries}`;
       if (tries > 100) throw new BadRequestException('slug already in use');
     }
-    // 2) Publicar apuntando al ID real del producto
-    const pub = await this.publicRepo.upsert(
-      {
-        product_id: product?.id || staged.source_id,
-        slug,
-        is_published: true,
-        category: staged.category || null,
-        tags: staged.tags || null,
-        images: staged.images || [],
-      },
-      { conflictPaths: ['product_id'] },
-    );
-    // Marcar staged como publicado para ocultarlo del inventario
-    await this.stagedRepo.update({ id }, { status: 'published' as any, title: publishTitle, variant_group: effectiveVariantGroup || null });
+    // 2) Publicar apuntando al ID real del producto. En una transacción que bloquea las unidades
+    // y sus reservas: una reserva hecha a la vez no puede quedar activa sobre la unidad publicada.
+    const pub = await this.inPublishClaim(reservedIds, async (tx) => {
+      const result = await tx.publicRepo.upsert(
+        {
+          product_id: product?.id || staged.source_id,
+          slug,
+          is_published: true,
+          category: staged.category || null,
+          tags: staged.tags || null,
+          images: staged.images || [],
+        },
+        { conflictPaths: ['product_id'] },
+      );
+      // Marcar staged como publicado para ocultarlo del inventario
+      await tx.stagedRepo.update({ id }, { status: 'published' as any, title: publishTitle, variant_group: effectiveVariantGroup || null });
+      return result;
+    });
     const mergeIds = staged.category !== 'accesorios' && Array.isArray(body?.mergeStagedIds)
       ? body.mergeStagedIds.map((value: unknown) => String(value || '').trim()).filter(Boolean).filter((value: string) => value !== id)
       : [];
@@ -1535,12 +1710,11 @@ export class AdminController {
       })
       .sort((a, b) => (publishedRank.get(a.product_id) ?? 999999) - (publishedRank.get(b.product_id) ?? 999999));
 
-    if (isAdminStaff(staff)) return { items };
     return {
       items: items.map((item) => ({
         ...item,
-        staged: withoutCost(item.staged),
-        linkedStaged: item.linkedStaged.map((linked) => withoutCost(linked)),
+        staged: costsFor(staff, item.staged),
+        linkedStaged: item.linkedStaged.map((linked) => costsFor(staff, linked)),
       })),
     };
   }
@@ -1727,6 +1901,8 @@ export class AdminController {
     if (action === 'publish') {
       await this.ensureCartAvailable();
       const items = await this.stagedRepo.findByIds(ids);
+      const reservationBlock = await reservationPublishBlock(this.productRepo.manager, items.map((s) => s.id));
+      if (reservationBlock) throw new BadRequestException(reservationBlock);
       const versionConfig = await this.loadProductVersionConfig();
       for (const s of items) {
         const saleType = String(s.sale_type || '').toUpperCase();
@@ -1785,11 +1961,13 @@ export class AdminController {
           slug = `${baseSlug}-${tries}`;
           if (tries > 100) throw new BadRequestException('slug already in use');
         }
-        await this.publicRepo.upsert(
-          { product_id: product?.id || s.source_id, slug, is_published: true, category: s.category || null, tags: s.tags || null, images: s.images || [] },
-          { conflictPaths: ['product_id'] },
-        );
-        await this.stagedRepo.update({ id: s.id }, { status: 'published' as any, title: publishTitle });
+        await this.inPublishClaim([s.id], async (tx) => {
+          await tx.publicRepo.upsert(
+            { product_id: product?.id || s.source_id, slug, is_published: true, category: s.category || null, tags: s.tags || null, images: s.images || [] },
+            { conflictPaths: ['product_id'] },
+          );
+          await tx.stagedRepo.update({ id: s.id }, { status: 'published' as any, title: publishTitle });
+        });
       }
     }
     return { ok: true };
@@ -1854,17 +2032,71 @@ export class AdminController {
   }
 
   @Post('public/:productId/unpublish')
-  async unpublishOne(@Headers('authorization') authHeader: string, @Param('productId') productId: string) {
-    this.requireAdmin(authHeader);
-    // 1) Despublicar en tabla pública
-    await this.publicRepo.update({ product_id: productId }, { is_published: false });
-    // 2) Intentar marcar staged como 'draft' usando SKU del producto
-    const prod = await this.productRepo.findOne({ where: { id: productId } });
-    if (prod?.sku) {
-      const staged = await this.stagedRepo.findOne({ where: { sku: prod.sku } });
-      if (staged) await this.stagedRepo.update({ id: staged.id }, { status: 'draft' as any });
+  async unpublishOne(@Headers('authorization') authHeader: string, @Param('productId') productId: string, @Body() body?: any) {
+    const staff = this.requireStaff(authHeader);
+    if (sellerKind(staff) !== 'admin') {
+      // Un vendedor solo despublica productos publicados de su ámbito, y si no puede hacerlo directamente lo solicita.
+      const scope = { strict: true, ownerUserId: this.ownerUserIdForStaff(staff) };
+      const { prod, staged } = await this.unpublishTarget(productId, scope);
+      if (!canDeleteDirectly(staff)) {
+        return this.requestDeletion(staff, { action: 'unpublish', productId, stagedId: null, sku: prod.sku, title: prod.title || staged.title || prod.sku || 'Producto', reason: body?.reason });
+      }
+      return this.performUnpublish(productId, scope);
     }
+    return this.performUnpublish(productId);
+  }
+
+  /**
+   * strict: exige que el producto exista, sea del dueño indicado, siga publicado y no esté reservado
+   * (vendedores y aprobaciones de solicitudes: el estado pudo cambiar desde que se pidió).
+   */
+  private async unpublishTarget(productId: string | null | undefined, opts: { strict?: boolean; ownerUserId?: number | null } = {}) {
+    const prod = productId ? await this.productRepo.findOne({ where: { id: productId } }) : null;
+    const staged = prod?.sku ? await this.stagedRepo.findOne({ where: { sku: prod.sku } }) : null;
+    if (opts.strict) {
+      if (!prod || !staged) throw new BadRequestException('El producto ya no existe.');
+      if (this.ownerUserIdForRecord(staged) !== (opts.ownerUserId ?? null)) throw new ForbiddenException();
+      if (String(staged.status || '').toLowerCase() !== 'published') throw new BadRequestException('El producto ya no está publicado (pudo venderse, reservarse o retirarse).');
+      const reservedMessage = await activeReservationMessage(this.productRepo.manager, staged.id);
+      if (reservedMessage) throw new BadRequestException(reservedMessage);
+    }
+    return { prod: prod as CatalogProduct, staged: staged as StagedProduct };
+  }
+
+  private async performUnpublish(productId: string, opts: { strict?: boolean; ownerUserId?: number | null } = {}) {
+    const { prod, staged } = await this.unpublishTarget(productId, opts);
+    const write = async (publicRepo: Repository<CatalogPublic>, stagedRepo: Repository<StagedProduct>) => {
+      // 1) Despublicar en tabla pública
+      await publicRepo.update({ product_id: productId }, { is_published: false });
+      // 2) La ficha vuelve a borrador solo si sigue publicada: una vendida, reservada u oculta no revive.
+      if (prod && staged) await stagedRepo.update({ id: staged.id, status: 'published' as any }, { status: 'draft' as any });
+    };
+    const manager: any = this.stagedRepo.manager;
+    if (opts.strict && staged && typeof manager?.transaction === 'function') {
+      // Se revalida con la ficha bloqueada: una venta o reserva simultánea espera o gana, nunca se pisa.
+      await manager.transaction(async (mgr: EntityManager) => {
+        await this.lockStagedForChange(mgr, staged.id, 'unpublish');
+        await write(mgr.getRepository(CatalogPublic), mgr.getRepository(StagedProduct));
+      });
+      return { ok: true };
+    }
+    await write(this.publicRepo, this.stagedRepo);
     return { ok: true };
+  }
+
+  /**
+   * Bloquea la ficha (FOR UPDATE) y vuelve a comprobar su estado dentro de la transacción:
+   * para despublicar debe seguir publicada; para borrar, no publicada. En ambos casos, sin reserva activa.
+   */
+  private async lockStagedForChange(mgr: EntityManager, stagedId: string, action: 'unpublish' | 'delete') {
+    const rows = await mgr.query(`SELECT status FROM staged_products WHERE id = $1 FOR UPDATE`, [stagedId]);
+    const row = (Array.isArray(rows?.[0]) ? rows[0] : rows)?.[0];
+    if (!row) throw new BadRequestException('El producto ya no existe.');
+    const status = String(row.status || '').toLowerCase();
+    if (action === 'unpublish' && status !== 'published') throw new BadRequestException('El producto ya no está publicado (pudo venderse, reservarse o retirarse).');
+    if (action === 'delete' && status === 'published') throw new BadRequestException('cannot delete published staged');
+    const reservedMessage = await activeReservationMessage(mgr, stagedId);
+    if (reservedMessage) throw new BadRequestException(reservedMessage);
   }
 
   @Post('public/:productId/replace-preventa')
@@ -1887,17 +2119,28 @@ export class AdminController {
     const currentStaged = currentProduct.sku
       ? await this.stagedRepo.findOne({ where: { sku: currentProduct.sku } })
       : null;
+    if (sellerKind(staff) !== 'admin') {
+      if (!currentStaged) throw new BadRequestException('product not found');
+      this.assertStagedAccess(staff, currentStaged);
+    }
     const currentSaleType = String(currentStaged?.sale_type || currentProduct.sale_type || '').toUpperCase();
     if (currentSaleType !== 'PREVENTA') throw new BadRequestException('product is not preventa');
 
     const replacement = await this.stagedRepo.findOne({ where: { id: replacementStagedId } });
     if (!replacement) throw new BadRequestException('replacement not found');
+    if (sellerKind(staff) !== 'admin') this.assertStagedAccess(staff, replacement);
+    // La unidad que entra debe ser del mismo dueño que la preventa que sustituye.
+    if (currentStaged && this.ownerUserIdForRecord(replacement) !== this.ownerUserIdForRecord(currentStaged)) {
+      throw new BadRequestException('La unidad de reemplazo es de otro inventario');
+    }
     if (String(replacement.id) === String(currentStaged?.id || '')) {
       throw new BadRequestException('replacement must be different');
     }
     if (['published', 'sold'].includes(String(replacement.status || '').toLowerCase())) {
       throw new BadRequestException('replacement is not available');
     }
+    const replacementReserved = await reservationPublishBlock(this.productRepo.manager, [replacement.id]);
+    if (replacementReserved) throw new BadRequestException(replacementReserved);
 
     const currentNotesForMerge = parseNotes(currentStaged?.notes);
     const replacementNotesForMerge = parseNotes(replacement.notes);
@@ -2067,53 +2310,56 @@ export class AdminController {
     if (existingReplacementPublic && existingReplacementPublic.id !== currentPublic.id) {
       await this.publicRepo.delete({ id: existingReplacementPublic.id });
     }
-    await this.publicRepo.manager.query(
-      `
-      UPDATE catalog_public
-      SET product_id = $1,
-          slug = $2,
-          is_published = true,
-          category = $3,
-          tags = $4,
-          images = $5::jsonb,
-          created_at = now(),
-          updated_at = now()
-      WHERE id = $6
-      `,
-      [
-        replacementProduct.id,
-        slug,
-        stagedForValidation.category || currentPublic.category || null,
-        replacement.tags || currentStaged?.tags || null,
-        JSON.stringify(mergedImages || []),
-        currentPublic.id,
-      ],
-    );
+    // Reclama la unidad de reemplazo frente a reservas (y libera una atrasada) en la misma transacción que la publica.
+    await this.inPublishClaim([replacement.id], async (tx) => {
+      await tx.query(
+        `
+        UPDATE catalog_public
+        SET product_id = $1,
+            slug = $2,
+            is_published = true,
+            category = $3,
+            tags = $4,
+            images = $5::jsonb,
+            created_at = now(),
+            updated_at = now()
+        WHERE id = $6
+        `,
+        [
+          replacementProduct.id,
+          slug,
+          stagedForValidation.category || currentPublic.category || null,
+          replacement.tags || currentStaged?.tags || null,
+          JSON.stringify(mergedImages || []),
+          currentPublic.id,
+        ],
+      );
 
-    await this.stagedRepo.update(
-      { id: replacement.id },
-      {
-        status: 'published' as any,
-        title: replacementTitle || replacement.title,
-        price: String(salePrice ?? '0'),
-        sale_type: replacementSaleType,
-        category: stagedForValidation.category || replacement.category || null,
-        images: mergedImages,
-        product_condition: stagedForValidation.product_condition || null,
-        iphone_model: stagedForValidation.iphone_model || null,
-        iphone_number: stagedForValidation.iphone_number ?? null,
-        storage_gb: stagedForValidation.storage_gb ?? null,
-        battery_cycles: stagedForValidation.battery_cycles ?? null,
-        battery_health: stagedForValidation.battery_health ?? null,
-        color: stagedForValidation.color || null,
-        includes: stagedForValidation.includes || null,
-        includes_extra: stagedForValidation.includes_extra || null,
-        keyboard_layout: stagedForValidation.keyboard_layout || null,
-        presentation: stagedForValidation.presentation || null,
-        variant_group: stagedForValidation.variant_group || null,
-        notes: stagedForValidation.notes,
-      },
-    );
+      await tx.stagedRepo.update(
+        { id: replacement.id },
+        {
+          status: 'published' as any,
+          title: replacementTitle || replacement.title,
+          price: String(salePrice ?? '0'),
+          sale_type: replacementSaleType,
+          category: stagedForValidation.category || replacement.category || null,
+          images: mergedImages,
+          product_condition: stagedForValidation.product_condition || null,
+          iphone_model: stagedForValidation.iphone_model || null,
+          iphone_number: stagedForValidation.iphone_number ?? null,
+          storage_gb: stagedForValidation.storage_gb ?? null,
+          battery_cycles: stagedForValidation.battery_cycles ?? null,
+          battery_health: stagedForValidation.battery_health ?? null,
+          color: stagedForValidation.color || null,
+          includes: stagedForValidation.includes || null,
+          includes_extra: stagedForValidation.includes_extra || null,
+          keyboard_layout: stagedForValidation.keyboard_layout || null,
+          presentation: stagedForValidation.presentation || null,
+          variant_group: stagedForValidation.variant_group || null,
+          notes: stagedForValidation.notes,
+        },
+      );
+    });
     await this.productRepo.update({ id: currentProduct.id }, { status: 'hidden' as any, stock: 0 });
     if (currentStaged) {
       await this.stagedRepo.delete({ id: currentStaged.id });
@@ -2136,6 +2382,9 @@ export class AdminController {
     let restoreProduct = false;
     let restoreLinkedId: string | null = null;
     const mainStaged = product.sku ? await this.stagedRepo.findOne({ where: { sku: product.sku } }) : null;
+    // Antes de revelar stock o ventas: solo productos del ámbito de quien llama.
+    if (mainStaged) this.assertStagedAccess(staff, mainStaged);
+    else if (sellerKind(staff) !== 'admin') throw new BadRequestException('product not found');
     const isAccessoryStock = mainStaged?.category === 'accesorios';
     const quantity = saleQuantity(body?.cantidad, isAccessoryStock);
     if (isAccessoryStock && currentStock < quantity) {
@@ -2157,7 +2406,8 @@ export class AdminController {
       // La escritura se aplica más abajo, tras validar la venta completa.
     }
 
-    if (mainStaged) this.assertStagedAccess(staff, mainStaged);
+    // Las unidades del grupo deben ser del mismo dueño que la ficha principal.
+    const groupOwner = mainStaged ? this.ownerUserIdForRecord(mainStaged) : null;
     const mainNotes = parseNotes(mainStaged?.notes);
     const linkedSkusFromMain = Array.isArray(mainNotes?.linkedSkus)
       ? mainNotes.linkedSkus.map((value: unknown) => String(value || '').trim()).filter(Boolean)
@@ -2170,7 +2420,7 @@ export class AdminController {
     const availableLinked = allPublishedStaged.filter((row) => {
       const rowSku = String(row.sku || '').trim();
       const rowNotes = parseNotes(row.notes);
-      return rowSku !== product.sku && (
+      return rowSku !== product.sku && this.ownerUserIdForRecord(row) === groupOwner && (
         String(rowNotes?.linkedMainSku || '').trim() === product.sku ||
         linkedSkusFromMain.some((sku: string) => sku.toLowerCase() === rowSku.toLowerCase())
       );
@@ -2190,9 +2440,10 @@ export class AdminController {
         linkedSkusFromMain.some((sku: string) => sku.toLowerCase() === candidateSku.toLowerCase()) ||
         Boolean(normalizedCandidateTitle && normalizedCandidateTitle === normalizedProductTitle)
       );
-      if (!candidate || !belongsToGroup) {
+      if (!candidate || !belongsToGroup || this.ownerUserIdForRecord(candidate) !== groupOwner) {
         throw new BadRequestException('La unidad seleccionada ya no pertenece a este grupo');
       }
+      if (sellerKind(staff) !== 'admin') this.assertStagedAccess(staff, candidate);
       await this.ensureSoldRecordsTable();
       const candidateSales = await this.productRepo.manager.query(
         `SELECT id FROM sold_records WHERE LOWER(COALESCE(sku, '')) = LOWER($1) LIMIT 1`,
@@ -2216,6 +2467,10 @@ export class AdminController {
     const soldUnitSku = soldLinked?.sku || product.sku || '';
     // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
     const accesoriosStock = this.accesoriosStockSelection(soldLinked || mainStaged, body);
+    // Antes de escribir nada: las tiendas (vendedores externos) no venden «en almacén».
+    if (String(body?.salePlaceType || '').trim() === 'almacen' && (soldLinked || mainStaged)?.owner_user_id != null) {
+      throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
+    }
     const soldAt = saleDateValue(body?.saleDate);
     if (!soldAt) throw new BadRequestException('invalid sale date');
     const explicitSalePrice = body?.salePrice;
@@ -2302,7 +2557,7 @@ export class AdminController {
     const publicProduct = await this.publicRepo.findOne({ where: { product_id: productId } });
     const productImageUrl = primaryImage(soldLinked?.images) || primaryImage(publicProduct?.images) || primaryImage(mainStaged?.images);
     const customerKindRaw = String(body?.customerKind || '').trim();
-    const customerKind = ['tranquilo', 'regateador'].includes(customerKindRaw) ? customerKindRaw : 'tranquilo';
+    const customerKind = ['tranquilo', 'medio', 'regateador'].includes(customerKindRaw) ? customerKindRaw : 'tranquilo';
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
     const saleLocation = salePlaceType === 'otro'
@@ -2310,11 +2565,14 @@ export class AdminController {
       : null;
     const mgr = this.productRepo.manager;
     const saleRows = await mgr.query(
-      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17) RETURNING *`,
-      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity],
+      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18) RETURNING *`,
+      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(soldLinked || mainStaged, quantity)],
     );
     const createdSale = saleRows[0];
+    // La unidad vendida cierra su reserva activa (pagada si compró quien reservó; si no, liberada).
+    const soldUnit = soldLinked || (!isAccessoryStock && (independentUnits || nextStock <= 0) ? mainStaged : null);
+    if (soldUnit) await closeReservationOnSale(mgr, soldUnit.id, createdSale?.id, customerPhone);
     await this.ensurePossibleClientsTable();
     await mgr.query(
       `
@@ -2400,6 +2658,20 @@ export class AdminController {
     const sync = await this.salesSync.dispatch(cancellationEventId);
     if (!sync.ok) {
       throw new BadRequestException(`No se pudo enviar la anulacion a Servicios: ${sync.error || sync.status}`);
+    }
+    // La venta anulada reabre la reserva que había cerrado: la unidad vuelve al inventario como reservada.
+    const restoredReservation = await restoreReservationOfSale(mgr, record.id);
+    if (restoredReservation) {
+      // Una unidad reservada no vuelve al catálogo: queda en inventario (sin publicar) hasta que se venda o se anule la reserva.
+      await this.stagedRepo.update({ id: restoredReservation.staged_id }, { status: 'draft' as any, stock: 1 });
+      if (product) {
+        await this.productRepo.update({ id: productId }, { status: 'listed' as any, stock: 1 });
+        await this.publicRepo.update({ product_id: productId }, { is_published: false });
+      }
+      await this.ensurePossibleClientsTable();
+      await mgr.query(`DELETE FROM possible_clients WHERE sale_id = $1`, [record.id]);
+      await mgr.query(`DELETE FROM sold_records WHERE id = $1`, [record.id]);
+      return { ok: true, source: 'inventory', reservationRestored: true, sync: { eventId: cancellationEventId, ...sync } };
     }
 
     if (!product && inventoryStaged) {
@@ -2539,6 +2811,7 @@ export class AdminController {
     const staff = this.requireStaff(authHeader);
     const scope = scopeForStaff(staff, owner);
     const mgr = this.productRepo.manager;
+    if (!scope.all && !scope.costs && isAdminStaff(staff)) await assertStoreOwner(mgr, scope.owner);
     await this.ensureSoldRecordsTable();
     await this.salesSync.ensureTable();
     await this.ensurePossibleClientsTable();
@@ -2584,8 +2857,12 @@ export class AdminController {
       WHERE ($3::boolean OR sr.owner_user_id IS NOT DISTINCT FROM $1)
       ORDER BY sr.sold_at DESC, sr.created_at DESC
     `, [scope.owner, Math.max(1, Number(process.env.SOLD_PHOTO_CLEANUP_DAYS) || 60), scope.all]);
-    const items = String(staff.role).toUpperCase() === 'ADMIN' ? rows : rows.map((row: Record<string, unknown>) => {
+    const isAdmin = String(staff.role).toUpperCase() === 'ADMIN';
+    const items = rows.map((row: Record<string, unknown>) => {
       const safe = { ...row };
+      // Costo de la venta: solo la tienda dueña (ni el admin ve el de otra tienda).
+      if (!canSeeCostsOf(staff, row.owner_user_id)) delete safe.cost_amount;
+      if (isAdmin) return safe;
       delete safe.customer_phone;
       // El desglose lleva ingreso, costo y ganancia por accesorio: solo ADMIN.
       delete safe.accesorios_desglose;
@@ -2810,24 +3087,31 @@ export class AdminController {
     return { ok: true, item: inserted?.[0] || null };
   }
 
-  /** Opciones del selector «Lugar de venta»: Delivery, Shalom y los lugares con más de 10 ventas. */
+  /**
+   * Opciones del selector «Lugar de venta», contadas solo con las ventas del mismo inventario.
+   * Macsomenos (y sus afiliados): Almacén, Delivery, Shalom y los lugares con más de 10 ventas.
+   * Vendedor externo (y su equipo): no tiene almacén ni puntos de Macsomenos; escribe dónde vendió
+   * y solo aparecen como opción sus propios lugares con más de 10 ventas.
+   */
   @Get('sale-places')
   async listSalePlaces(@Headers('authorization') authHeader: string) {
-    this.requireStaff(authHeader);
+    const staff = this.requireStaff(authHeader);
     await this.ensureSoldRecordsTable();
     await this.ensurePossibleClientsTable();
     const mgr = this.productRepo.manager;
+    const owner = this.ownerUserIdForStaff(staff);
     const rows = await mgr.query(`
       SELECT text, sum(n)::int AS n FROM (
         SELECT sale_location AS text, count(*)::int AS n FROM sold_records
-         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' GROUP BY 1
+         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' AND owner_user_id IS NOT DISTINCT FROM $1::int GROUP BY 1
         UNION ALL
         SELECT sale_location AS text, count(*)::int AS n FROM possible_clients
-         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' AND sale_id IS NULL GROUP BY 1
+         WHERE sale_place_type = 'otro' AND COALESCE(sale_location, '') <> '' AND sale_id IS NULL AND owner_user_id IS NOT DISTINCT FROM $1::int GROUP BY 1
       ) places GROUP BY 1
-    `);
+    `, [owner]);
+    if (owner !== null) return { fixed: [], warehouse: false, frequent: frequentSalePlaces(rows, [], false) };
     const points = await mgr.query(`SELECT id::text AS id, name, aliases, name_key, alias_keys FROM delivery_points WHERE active`).catch(() => []);
-    return { fixed: ['Delivery', 'Shalom'], frequent: frequentSalePlaces(rows, points) };
+    return { fixed: ['Delivery', 'Shalom'], warehouse: true, frequent: frequentSalePlaces(rows, points) };
   }
 
   @Get('possible-clients')
@@ -2879,8 +3163,9 @@ export class AdminController {
     const saleLocationRaw = normalizeSaleLocation(firstFilled(body?.saleLocation, body?.sale_location, current.sale_location, ''));
     const saleLocation = salePlaceType === 'otro' ? saleLocationRaw : '';
 
-    if (customerKind && !['tranquilo', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
+    if (customerKind && !['tranquilo', 'medio', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
     if (salePlaceType && !['almacen', 'otro'].includes(salePlaceType)) throw new BadRequestException('invalid sale place');
+    if (salePlaceType === 'almacen' && current.owner_user_id != null && body && ('salePlaceType' in body || 'sale_place_type' in body)) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
     if (salePlaceType === 'otro' && !saleLocation) throw new BadRequestException('sale location required');
 
     const rows = await mgr.query(
@@ -2942,7 +3227,8 @@ export class AdminController {
     const salePlaceTypeRaw = String(body?.salePlaceType || '').trim();
     const salePlaceType = ['almacen', 'otro'].includes(salePlaceTypeRaw) ? salePlaceTypeRaw : null;
     const saleLocation = normalizeSaleLocation(body?.saleLocation);
-    if (!['tranquilo', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
+    if (!['tranquilo', 'medio', 'regateador'].includes(customerKind)) throw new BadRequestException('invalid customer kind');
+    if (salePlaceType === 'almacen' && currentRows[0].owner_user_id != null) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
     if (salePlaceType === 'otro' && !saleLocation) throw new BadRequestException('sale location required');
     const photoUrl = clientPhotoUrl(body?.clientPhotoUrl) || currentRows[0].client_photo_url || null;
     const publicProduct = currentRows[0].product_id

@@ -17,14 +17,16 @@ export function normalizeSaleLocation(value: unknown): string {
  * Agrupa los lugares escritos a mano (sin distinguir mayúsculas, tildes ni el
  * prefijo «CC») y devuelve los que tienen más de FREQUENT_SALE_PLACE_MIN ventas.
  * Si coinciden con un punto de entrega registrado se usa su nombre oficial.
+ * Con skipFixed (por defecto) se omiten Delivery/Shalom, que ya son opciones fijas; un vendedor
+ * externo no tiene opciones fijas, así que para él cuentan como cualquier otro lugar.
  */
-export function frequentSalePlaces(rows: Array<{ text: unknown; n: unknown }>, points: PointLike[] = []) {
+export function frequentSalePlaces(rows: Array<{ text: unknown; n: unknown }>, points: PointLike[] = [], skipFixed = true) {
   const groups = new Map<string, { names: Map<string, number>; count: number; point: PointLike | null }>();
   for (const row of rows) {
     const text = String(row.text ?? '').trim().replace(/\s+/g, ' ');
     const point = exactPointMatch(text, points);
     const key = point ? `point:${point.id}` : locationKey(text);
-    if (!key || FIXED_BY_KEY.has(locationKey(text))) continue;
+    if (!key || (skipFixed && FIXED_BY_KEY.has(locationKey(text)))) continue;
     const n = Number(row.n) || 0;
     const group = groups.get(key) || { names: new Map<string, number>(), count: 0, point };
     group.count += n;

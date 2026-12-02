@@ -80,7 +80,7 @@ export function skipPending(reminders: Partial<Reminders> | null | undefined, re
   return out;
 }
 
-export function reminderMessage(kind: ReminderKind, a: { scheduled_at: Date | string; customer_name?: string | null; customer_contact: string; product_title: string; sku?: string | null; note?: string | null }, panelUrl: string) {
+export function reminderMessage(kind: ReminderKind, a: { scheduled_at: Date | string; customer_name?: string | null; customer_contact: string; product_title: string; sku?: string | null; note?: string | null; appointment_type?: string | null; delivery_location?: string | null }, panelUrl: string) {
   const when = new Date(a.scheduled_at);
   const head = kind === 'same_day'
     ? `📅 Recordatorio: cita HOY a las ${limaTime(when)}`
@@ -93,6 +93,8 @@ export function reminderMessage(kind: ReminderKind, a: { scheduled_at: Date | st
     `Producto: ${a.product_title}`,
     `SKU: ${a.sku?.trim() || '-'}`,
   ];
+  if (a.appointment_type === 'entrega') lines.push(`Tipo: Entrega en ${a.delivery_location?.trim() || '-'}`);
+  else if (a.appointment_type === 'almacen') lines.push('Tipo: Cita en almacén');
   if (a.note?.trim()) lines.push(`Nota: ${a.note.trim()}`);
   lines.push(panelUrl);
   return lines.join('\n');

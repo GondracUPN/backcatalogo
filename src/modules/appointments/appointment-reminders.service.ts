@@ -54,7 +54,7 @@ export class AppointmentRemindersService implements OnModuleInit, OnModuleDestro
             'dueAt', now() + interval '90 seconds'))
         FROM next_reminder n WHERE a.id = n.id
         RETURNING a.id, n.kind AS kind, a.scheduled_at, a.customer_name, a.customer_contact, a.product_title, a.sku, a.note,
-          a.reminders->n.kind AS reminder`);
+          a.appointment_type, a.delivery_location, a.reminders->n.kind AS reminder`);
         const rows = Array.isArray(result[0]) ? result[0] : result;
         const row = rows[0];
         if (!row) break;

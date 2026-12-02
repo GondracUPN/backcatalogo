@@ -19,6 +19,9 @@ export const APPOINTMENTS_DDL = [
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
+  // Tipo de cita: 'almacen' (el cliente viene) o 'entrega' (vamos al lugar indicado).
+  `ALTER TABLE appointments ADD COLUMN IF NOT EXISTS appointment_type text NOT NULL DEFAULT 'almacen'`,
+  `ALTER TABLE appointments ADD COLUMN IF NOT EXISTS delivery_location text NULL`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_status_scheduled ON appointments (status, scheduled_at)`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_owner ON appointments (owner_user_id, scheduled_at)`,
 ];

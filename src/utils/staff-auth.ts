@@ -17,9 +17,28 @@ export function requireRole(auth: AuthService, authHeader: string | undefined, r
   return payload;
 }
 
-/** null = inventario/datos de Macsomenos; número = datos propios de un vendedor independiente. */
-export function ownerUserIdForStaff(staff: StaffPayload): number | null {
-  return String(staff?.role || '').toUpperCase() === 'VENDEDOR' && !staff?.canViewServiceInventory
-    ? Number(staff.sub)
-    : null;
+/**
+ * null = inventario/datos de Macsomenos; número = datos de un vendedor externo.
+ * Una cuenta del equipo de un vendedor externo trabaja sobre los datos de ese vendedor.
+ */
+export function ownerUserIdForStaff(staff: Pick<StaffPayload, 'role' | 'sub' | 'canViewServiceInventory'> & { parentUserId?: number | null }): number | null {
+  if (String(staff?.role || '').toUpperCase() !== 'VENDEDOR' || staff?.canViewServiceInventory) return null;
+  return staff.parentUserId ? Number(staff.parentUserId) : Number(staff.sub);
+}
+
+export type SellerKind = 'admin' | 'affiliated' | 'external' | 'team' | 'other';
+
+/** admin; afiliado (ve el inventario de Macsomenos); externo (dueño de su inventario); team (cuenta del equipo de un externo). */
+export function sellerKind(staff: { role?: string; canViewServiceInventory?: boolean; parentUserId?: number | null } | null | undefined): SellerKind {
+  const role = String(staff?.role || '').toUpperCase();
+  if (role === 'ADMIN') return 'admin';
+  if (role !== 'VENDEDOR') return 'other';
+  if (staff?.canViewServiceInventory) return 'affiliated';
+  return staff?.parentUserId ? 'team' : 'external';
+}
+
+/** Quién puede borrar/despublicar sin pedir aprobación: el admin y el vendedor externo dueño. */
+export function canDeleteDirectly(staff: Parameters<typeof sellerKind>[0]) {
+  const kind = sellerKind(staff);
+  return kind === 'admin' || kind === 'external';
 }

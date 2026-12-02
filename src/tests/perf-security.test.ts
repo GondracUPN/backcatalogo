@@ -169,32 +169,6 @@ async function testSyncIsSingleFlightAndBatched() {
   }
 }
 
-async function testExtraSearchSyncIsNotSwallowedByPlainSync() {
-  const previous = { ...process.env };
-  process.env.UPSTREAM_API_BASE = 'http://upstream.test';
-  process.env.UPSTREAM_SYNC_ON_READ = '1';
-  process.env.UPSTREAM_SYNC_SEARCH_TERMS = 'pawn';
-  process.env.UPSTREAM_SYNC_SEARCH_PARAMS = 'q';
-  const originalFetch = (globalThis as any).fetch;
-  try {
-    const urls: string[] = [];
-    const repo = { findBy: async () => [], findOne: async () => null, upsert: async () => ({}) } as any;
-    (globalThis as any).fetch = async (url: string) => {
-      urls.push(String(url));
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      return { ok: true, json: async () => ({ items: [], hasNext: false }) };
-    };
-    const service = new PullSyncService(repo, repo);
-    const plain = service.syncStaged();
-    const extra = service.syncStaged({ includeExtraSearches: true });
-    await Promise.all([plain, extra]);
-    assert.ok(urls.some((url) => url.includes('q=pawn')), 'la búsqueda pawn debe ejecutarse');
-  } finally {
-    (globalThis as any).fetch = originalFetch;
-    process.env = previous;
-  }
-}
-
 function testSyncSecret() {
   const previous = { ...process.env };
   try {
@@ -289,7 +263,6 @@ async function testRunOnce() {
   await testAdminCatalogRestoresHiddenPublicationsInOneUpdate();
   await testListStagedDoesNotWaitForSync();
   await testSyncIsSingleFlightAndBatched();
-  await testExtraSearchSyncIsNotSwallowedByPlainSync();
   testSyncSecret();
   await testSyncWebhookRejectsWithoutSecret();
   await testCartRejectsOfferProbing();

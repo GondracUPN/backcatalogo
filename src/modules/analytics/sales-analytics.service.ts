@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Range } from './analytics.service';
-import { SalesScope } from '../../utils/sales-scope';
+import { assertStoreOwner, SalesScope } from '../../utils/sales-scope';
+import { ensureSellerProfilesTable } from '../sellers/seller-profiles.store';
 
 const previousChange = (current: number, previous: number) =>
   previous > 0
@@ -27,6 +28,48 @@ export class SalesAnalyticsService {
         ])
       )[0]?.name,
     );
+  }
+
+  /** El admin solo consulta tiendas reales (vendedores externos), no afiliados ni ayudantes. */
+  async forStore<T>(scope: SalesScope, run: () => Promise<T>): Promise<T> {
+    // Solo cuando el admin pide otra tienda (las cuentas de una tienda ya traen su dueño en el token).
+    if (!scope.all && !scope.costs) await assertStoreOwner(this.db, scope.owner);
+    return run();
+  }
+
+  private async hasColumn(table: string, column: string) {
+    const rows = await this.db.query(
+      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
+      [table, column],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Ganancia de un vendedor externo: precio de venta − costo registrado, solo con las ventas
+   * que tienen costo. Macsomenos no tiene costo histórico por venta: se queda en null.
+   */
+  private async sellerMargin(range: Range, scope: SalesScope) {
+    // Solo la propia tienda ve su ganancia y sus costos (ni el admin ve los de otra tienda).
+    if (scope.all || scope.owner === null || !scope.costs) return null;
+    if (!(await this.has('sold_records')) || !(await this.hasColumn('sold_records', 'cost_amount'))) return null;
+    const rows = await this.db.query(
+      `SELECT (sold_at >= $2) AS current,
+        COALESCE(sum(sale_price - cost_amount) FILTER(WHERE cost_amount IS NOT NULL),0)::float8 AS profit,
+        COALESCE(sum(cost_amount),0)::float8 AS cost,
+        count(*) FILTER(WHERE cost_amount IS NOT NULL)::int AS with_cost,
+        count(*)::int AS sales
+      FROM sold_records WHERE sold_at >= $1 AND sold_at < $3 AND owner_user_id = $4::int GROUP BY 1`,
+      [range.prevFrom, range.from, range.to, scope.owner],
+    );
+    const empty = { profit: 0, cost: 0, with_cost: 0, sales: 0 };
+    const current = rows.find((row: { current: boolean }) => row.current) || empty;
+    const previous = rows.find((row: { current: boolean }) => !row.current) || empty;
+    return {
+      profit: metric(current.profit, previous.profit),
+      cost: current.cost,
+      coverage: { sales: current.with_cost, total: current.sales },
+    };
   }
 
   async summary(range: Range, scope: SalesScope) {
@@ -97,9 +140,11 @@ export class SalesAnalyticsService {
       ),
       conversionDefinition:
         'Solicitudes creadas en el periodo que actualmente están entregadas / solicitudes creadas. Las ventas manuales sin solicitud no forman parte de esta tasa.',
-      margin: null,
+      margin: await this.sellerMargin(range, scope),
       marginReason:
-        'No disponible: no hay costo histórico por venta. El costo actual de inventario no permite reconstruir el margen histórico.',
+        scope.costs && scope.owner !== null && !scope.all
+          ? 'Ganancia = precio de venta − precio de costo, solo con las ventas cuyo producto tenía costo registrado.'
+          : 'No disponible: no hay costo histórico por venta. El costo actual de inventario no permite reconstruir el margen histórico.',
     };
   }
 
@@ -200,7 +245,9 @@ export class SalesAnalyticsService {
     };
   }
 
+  /** Tiendas (vendedores externos). Las cuentas afiliadas y las de equipo (ayudantes) no son tiendas. */
   async sellers(range: Range) {
+    await ensureSellerProfilesTable(this.db);
     const saleTable = await this.has('sold_records');
     const aggregate = saleTable
       ? `SELECT owner_user_id,
@@ -220,7 +267,9 @@ export class SalesAnalyticsService {
       COALESCE(s.revenue,0)::float8 AS revenue,COALESCE(s.previous_revenue,0)::float8 AS previous_revenue,
       COALESCE(st.active,0)::int AS active,${saleTable ? '(SELECT max(last.sold_at) FROM sold_records last WHERE last.owner_user_id=u.id)' : 'NULL::timestamptz'} AS last_sale
       FROM "User" u LEFT JOIN sales s ON s.owner_user_id=u.id LEFT JOIN stock st ON st.owner_user_id=u.id
-      WHERE u.role='VENDEDOR' AND NOT u.can_view_service_inventory ORDER BY revenue DESC,u.id`,
+      WHERE u.role='VENDEDOR' AND NOT u.can_view_service_inventory
+        AND NOT EXISTS (SELECT 1 FROM seller_profiles sp WHERE sp.user_id=u.id AND sp.parent_user_id IS NOT NULL)
+      ORDER BY revenue DESC,u.id`,
       [range.prevFrom, range.from, range.to],
     );
     return {

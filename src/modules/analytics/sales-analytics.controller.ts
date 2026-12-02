@@ -34,7 +34,7 @@ export class SalesAnalyticsController {
     @Query('owner') owner?: string,
   ) {
     const { range, scope } = this.context(auth, from, to, owner);
-    return this.sales.summary(range, scope);
+    return this.sales.forStore(scope, () => this.sales.summary(range, scope));
   }
 
   @Get('sales/timeline')
@@ -46,7 +46,7 @@ export class SalesAnalyticsController {
     @Query('group') group?: string,
   ) {
     const { range, scope } = this.context(auth, from, to, owner, group);
-    return this.sales.timeline(range, scope);
+    return this.sales.forStore(scope, () => this.sales.timeline(range, scope));
   }
 
   @Get('sales/products')
@@ -57,7 +57,7 @@ export class SalesAnalyticsController {
     @Query('owner') owner?: string,
   ) {
     const { range, scope } = this.context(auth, from, to, owner);
-    return this.sales.products(range, scope);
+    return this.sales.forStore(scope, () => this.sales.products(range, scope));
   }
 
   @Get('sales/channels')
@@ -68,7 +68,7 @@ export class SalesAnalyticsController {
     @Query('owner') owner?: string,
   ) {
     const { range, scope } = this.context(auth, from, to, owner);
-    return this.sales.channels(range, scope);
+    return this.sales.forStore(scope, () => this.sales.channels(range, scope));
   }
 
   @Get('sales/stock')
@@ -76,9 +76,8 @@ export class SalesAnalyticsController {
     @Headers('authorization') auth: string,
     @Query('owner') owner?: string,
   ) {
-    return this.sales.stock(
-      scopeForStaff(requireRole(this.auth, auth, ['ADMIN', 'VENDEDOR']), owner),
-    );
+    const scope = scopeForStaff(requireRole(this.auth, auth, ['ADMIN', 'VENDEDOR']), owner);
+    return this.sales.forStore(scope, () => this.sales.stock(scope));
   }
 
   @Get('sellers')

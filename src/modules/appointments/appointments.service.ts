@@ -9,7 +9,21 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/;
 const STATUSES = ['scheduled', 'done', 'cancelled'];
 const COLUMNS = `id, customer_name, customer_contact, product_id, product_title, sku, scheduled_at, note, status,
-  owner_user_id, created_by, source_request_id, reminders, created_at, updated_at`;
+  appointment_type, delivery_location, owner_user_id, created_by, source_request_id, reminders, created_at, updated_at`;
+const TYPES = ['almacen', 'entrega'];
+
+function appointmentType(value: unknown) {
+  const type = String(value ?? '').trim() || 'almacen';
+  if (!TYPES.includes(type)) throw new BadRequestException('El tipo de cita debe ser almacén o entrega.');
+  return type;
+}
+
+/** Tipo y lugar: el lugar es obligatorio para entregas y se descarta en citas de almacén. */
+function typeAndLocation(typeValue: unknown, locationValue: unknown) {
+  const type = appointmentType(typeValue);
+  const location = type === 'entrega' ? text(locationValue, 'El lugar de entrega', 300, true) : null;
+  return { type, location };
+}
 
 /** Fecha ISO; sin zona horaria se interpreta como hora de Lima. */
 export function parseScheduledAt(value: unknown, field = 'scheduledAt'): Date {
@@ -109,13 +123,16 @@ export class AppointmentsService {
     await ensureAppointmentsTable(this.db);
     const scheduledAt = parseScheduledAt(body?.scheduledAt);
     const reminders = remindersFor(scheduledAt, ownerUserIdForStaff(staff));
+    const { type, location } = typeAndLocation(body?.appointmentType, body?.deliveryLocation);
     const values = [
       text(body?.customerName, 'El cliente', 120), contact(body?.customerContact), uuidOrNull(body?.productId, 'productId'),
       text(body?.productTitle, 'El producto', 200, true), text(body?.sku, 'El SKU', 80), scheduledAt, text(body?.note, 'La nota', 500),
       ownerUserIdForStaff(staff), Number(staff.sub) || null, uuidOrNull(body?.sourceRequestId, 'sourceRequestId'), JSON.stringify(reminders),
+      type, location,
     ];
     const rows = await this.rows(`INSERT INTO appointments (customer_name, customer_contact, product_id, product_title, sku, scheduled_at, note,
-      owner_user_id, created_by, source_request_id, reminders) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) RETURNING ${COLUMNS}`, values);
+      owner_user_id, created_by, source_request_id, reminders, appointment_type, delivery_location)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13) RETURNING ${COLUMNS}`, values);
     return rows[0];
   }
 
@@ -132,6 +149,14 @@ export class AppointmentsService {
     if (has('productTitle')) set('product_title', text(body.productTitle, 'El producto', 200, true));
     if (has('sku')) set('sku', text(body.sku, 'El SKU', 80));
     if (has('note')) set('note', text(body.note, 'La nota', 500));
+    if (has('appointmentType') || has('deliveryLocation')) {
+      const { type, location } = typeAndLocation(
+        has('appointmentType') ? body.appointmentType : current.appointment_type,
+        has('deliveryLocation') ? body.deliveryLocation : current.delivery_location,
+      );
+      set('appointment_type', type);
+      set('delivery_location', location);
+    }
     if (has('scheduledAt')) {
       const next = parseScheduledAt(body.scheduledAt);
       if (next.getTime() !== new Date(current.scheduled_at).getTime()) {
