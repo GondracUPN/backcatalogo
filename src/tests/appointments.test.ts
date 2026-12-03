@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
 import { computeReminders, reminderMessage, skipPending } from '../modules/appointments/appointment-time';
-import { AppointmentsService } from '../modules/appointments/appointments.service';
+import { AppointmentsService, outcomeSummary } from '../modules/appointments/appointments.service';
 import { AppointmentRemindersService } from '../modules/appointments/appointment-reminders.service';
 import { APPOINTMENTS_DDL } from '../modules/appointments/appointments.schema';
 
@@ -59,6 +59,23 @@ function pure() {
   for (const part of ['HOY', 'Usuario WhatsApp: @ana.mac', 'SKU: -', 'Producto: MacBook Air M2']) assert.ok(today.includes(part), part);
   assert.ok(reminderMessage('same_day', { ...base, appointment_type: 'entrega', delivery_location: 'Miraflores, Av. Larco 123' }, 'u').includes('Tipo: Entrega en Miraflores, Av. Larco 123'));
   assert.ok(reminderMessage('same_day', { ...base, appointment_type: 'almacen' }, 'u').includes('Tipo: Cita en almacén'));
+
+  // Porcentajes: denominador = compra hecha + no compró + no respondió; el resto no cuenta.
+  const summary = outcomeSummary({ purchased: 3, no_purchase: 2, no_response: 1, done: 4, scheduled: 9, cancelled: 5 });
+  assert.equal(summary.withOutcome, 6);
+  assert.deepEqual(summary.outcomes.purchased, { count: 3, percent: 50 });
+  assert.deepEqual(summary.outcomes.no_purchase, { count: 2, percent: 33.3 });
+  assert.deepEqual(summary.outcomes.no_response, { count: 1, percent: 16.7 });
+  assert.equal(summary.conversionRate, 50);
+  assert.equal(summary.legacyDone, 4);
+  assert.equal(summary.scheduled, 9);
+  assert.equal(summary.cancelled, 5);
+  // Sin resultados: 0 %, nunca NaN; valores basura cuentan como 0.
+  const empty = outcomeSummary({ scheduled: 2, purchased: 'x' as any, no_purchase: -3 });
+  assert.equal(empty.withOutcome, 0);
+  assert.deepEqual(empty.outcomes.purchased, { count: 0, percent: 0 });
+  assert.equal(empty.conversionRate, 0);
+  assert.equal(outcomeSummary({ purchased: 1 }).conversionRate, 100);
 }
 
 async function main() {
@@ -142,7 +159,7 @@ async function main() {
     assert.equal((await service.list(seller, {})).items.length, 1);
     assert.equal((await service.list(admin, {})).items.length, 2);
     await assert.rejects(() => service.update(seller, created.id, { note: 'x' }), /no encontrada/);
-    await assert.rejects(() => service.changeStatus(seller, created.id, { status: 'done' }), /no encontrada/);
+    await assert.rejects(() => service.changeStatus(seller, created.id, { status: 'purchased' }), /no encontrada/);
 
     // Nada vence todavía.
     await reminders.drain();
@@ -202,8 +219,12 @@ async function main() {
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(cancelled.reminders.same_day.state, 'skipped');
     assert.equal(cancelled.reminders.day_before.state, 'skipped');
-    const done = await service.changeStatus(admin, created.id, { status: 'done' });
+    await assert.rejects(() => service.changeStatus(admin, created.id, { status: 'done' }), /resultado/, '"Realizada" ya no se asigna');
+    await assert.rejects(() => service.changeStatus(admin, created.id, { status: 'otro' }), /Estado no válido/);
+    const done = await service.changeStatus(admin, created.id, { status: 'purchased' });
+    assert.equal(done.status, 'purchased');
     assert.equal(done.reminders.same_day.state, 'skipped');
+    assert.equal(done.reminders.same_day.reason, 'compra hecha');
     const before = calls.length;
     await makeDue(created.id, 'same_day');
     await makeDue(toCancel.id, 'same_day');
@@ -262,6 +283,111 @@ async function main() {
     await reminders.drain();
     assert.equal(calls.length, beforeLate, 'sin fetch');
     assert.equal((await reminder(late.id, 'day_before')).state, 'skipped');
+    // Resultados de cita: cada uno omite avisos pendientes, se puede corregir y el worker no los envía.
+    await pg.exec('DELETE FROM appointments');
+    const outcomeAppt = async (status: string, days: number) => {
+      const a = await service.create(admin, { ...input, scheduledAt: inDays(days) });
+      return status === 'scheduled' ? a : service.changeStatus(admin, a.id, { status });
+    };
+    const noBuy = await outcomeAppt('no_purchase', 2);
+    assert.equal(noBuy.status, 'no_purchase');
+    assert.equal(noBuy.reminders.day_before.reason, 'no compró');
+    const noReply = await outcomeAppt('no_response', 3);
+    assert.equal(noReply.reminders.same_day.reason, 'no respondió');
+    await outcomeAppt('purchased', 4);
+    await outcomeAppt('purchased', 5);
+    await outcomeAppt('cancelled', 6);
+    await outcomeAppt('scheduled', 7);
+    const fixed = await service.changeStatus(admin, noReply.id, { status: 'purchased' });
+    assert.equal(fixed.status, 'purchased', 'corrige el resultado sin volver a agendar');
+    // Legado: una cita "Realizada" antigua sigue listándose y se puede reclasificar.
+    const legacy = await outcomeAppt('scheduled', 8);
+    await query(`UPDATE appointments SET status = 'done' WHERE id = $1`, [legacy.id]);
+    // Un vendedor independiente no suma en el resumen de Macsomenos.
+    await service.changeStatus(seller, (await service.create(seller, { ...input, scheduledAt: inDays(2) })).id, { status: 'purchased' });
+    for (const a of (await query(`SELECT id FROM appointments WHERE status <> 'scheduled'`)) as any[]) {
+      await query(`UPDATE appointments SET reminders = jsonb_set(jsonb_set(reminders, '{same_day,state}', '"pending"'), '{same_day,dueAt}', to_jsonb((now() - interval '1 second')::text)) WHERE id = $1`, [a.id]);
+    }
+    const beforeOutcomes = calls.length;
+    await reminders.drain();
+    assert.equal(calls.length, beforeOutcomes, 'las citas con resultado (o legadas) no avisan');
+
+    let sum = await service.summary(admin);
+    assert.equal(sum.withOutcome, 4);
+    assert.deepEqual(sum.outcomes.purchased, { count: 3, percent: 75 });
+    assert.deepEqual(sum.outcomes.no_purchase, { count: 1, percent: 25 });
+    assert.deepEqual(sum.outcomes.no_response, { count: 0, percent: 0 });
+    assert.equal(sum.legacyDone, 1);
+    assert.equal(sum.cancelled, 1);
+    assert.equal(sum.scheduled, 1);
+    const sellerSum = await service.summary(seller);
+    assert.equal(sellerSum.withOutcome, 1);
+    assert.equal(sellerSum.conversionRate, 100);
+    // Por rango de fecha de la cita.
+    sum = await service.summary(admin, { from: inDays(3, '00:00'), to: inDays(5, '23:59') });
+    assert.equal(sum.withOutcome, 3);
+    assert.equal(sum.conversionRate, 100);
+    await assert.rejects(() => service.summary(admin, { from: 'ayer' }), /ISO/);
+
+    // Filtros: cada resultado, el legado y 'closed' (todos los resultados).
+    assert.equal((await service.list(admin, { status: 'purchased' })).items.length, 3);
+    assert.equal((await service.list(admin, { status: 'no_purchase' })).items.length, 1);
+    assert.equal((await service.list(admin, { status: 'no_response' })).items.length, 0);
+    assert.equal((await service.list(admin, { status: 'done' })).items.length, 1);
+    assert.equal((await service.list(admin, { status: 'closed' })).items.length, 5);
+    await assert.rejects(() => service.list(admin, { status: 'realizada' }), /Estado no válido/);
+    const reclassified = await service.changeStatus(admin, legacy.id, { status: 'no_purchase' });
+    assert.equal(reclassified.status, 'no_purchase');
+    assert.equal((await service.summary(admin)).legacyDone, 0);
+
+    // Deshacer un resultado de una cita ya pasada: vuelve a agendada (vencida) sin avisos y se puede reprogramar.
+    const past = await service.create(admin, { ...input, scheduledAt: inDays(2) });
+    await query(`UPDATE appointments SET scheduled_at = now() - interval '2 days' WHERE id = $1`, [past.id]);
+    await service.changeStatus(admin, past.id, { status: 'purchased' });
+    const undone = await service.changeStatus(admin, past.id, { status: 'scheduled' });
+    assert.equal(undone.status, 'scheduled');
+    assert.equal(undone.reminders.day_before.state, 'skipped');
+    assert.equal(undone.reminders.same_day.reason, 'la cita ya pasó');
+    const beforePast = calls.length;
+    await reminders.drain();
+    assert.equal(calls.length, beforePast, 'una cita vencida no avisa');
+    assert.equal((await service.update(admin, past.id, { scheduledAt: inDays(3) })).reminders.day_before.state, 'pending');
+    // Igual para un vendedor independiente (sus avisos siempre están omitidos).
+    const sellerPast = await service.create(seller, { ...input, scheduledAt: inDays(2) });
+    await query(`UPDATE appointments SET scheduled_at = now() - interval '1 day' WHERE id = $1`, [sellerPast.id]);
+    await service.changeStatus(seller, sellerPast.id, { status: 'no_response' });
+    assert.equal((await service.changeStatus(seller, sellerPast.id, { status: 'scheduled' })).status, 'scheduled');
+    await pg.query('DELETE FROM appointments WHERE id = ANY($1::uuid[])', [[past.id, sellerPast.id]]);
+
+    // "Próximas semanas": cita sin fecha, sin avisos, listada al final de las próximas.
+    await assert.rejects(() => service.create(admin, { ...input, scheduledAt: undefined }), /ISO/, 'la fecha sigue siendo obligatoria salvo null explícito');
+    await assert.rejects(() => service.create(admin, { ...input, scheduledAt: '' }), /ISO/);
+    const undated = await service.create(admin, { ...input, scheduledAt: null });
+    assert.equal(undated.scheduled_at, null);
+    assert.deepEqual(undated.reminders, {});
+    let upcoming = (await service.list(admin, {})).items;
+    assert.equal(upcoming[upcoming.length - 1].id, undated.id, 'sin fecha al final');
+    assert.ok(!(await service.list(admin, { status: 'scheduled', from: inDays(-1, '00:00') })).items.some((i: any) => i.id === undated.id), 'un rango explícito excluye las sin fecha');
+    // Al fijar la fecha se programan los avisos; volver a "por definir" los omite.
+    const dated = await service.update(admin, undated.id, { scheduledAt: inDays(4) });
+    assert.ok(dated.scheduled_at);
+    assert.equal(dated.reminders.day_before.state, 'pending');
+    const undatedAgain = await service.update(admin, undated.id, { scheduledAt: null });
+    assert.equal(undatedAgain.scheduled_at, null);
+    assert.deepEqual(undatedAgain.reminders, {});
+    assert.equal((await service.update(admin, undated.id, { scheduledAt: null, note: 'llamar en 2 semanas' })).note, 'llamar en 2 semanas');
+    // Resultado y vuelta a agendar sin fecha no fallan por "pasado".
+    await service.changeStatus(admin, undated.id, { status: 'no_response' });
+    const rescheduled = await service.changeStatus(admin, undated.id, { status: 'scheduled' });
+    assert.equal(rescheduled.status, 'scheduled');
+    assert.deepEqual(rescheduled.reminders, {});
+    await service.changeStatus(admin, undated.id, { status: 'cancelled' });
+    await assert.rejects(() => service.update(admin, undated.id, { scheduledAt: inDays(3) }), /agendada/);
+    const beforeUndated = calls.length;
+    await reminders.drain();
+    assert.equal(calls.length, beforeUndated);
+    upcoming = (await service.list(admin, { status: 'all' })).items;
+    assert.equal(upcoming[upcoming.length - 1].id, undated.id, 'NULLS LAST también en orden descendente');
     console.log('appointments.test.ts ok');
   } finally {
     globalThis.fetch = originalFetch;

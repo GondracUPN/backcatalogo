@@ -14,6 +14,13 @@ export class AppointmentsController {
     return this.appointments.list(staff, { from, to, status });
   }
 
+  // Conversión cita → venta: conteo y porcentaje de cada resultado (compra hecha / no compró / no respondió).
+  @Get('summary')
+  summary(@Headers('authorization') authHeader: string, @Query('from') from?: string, @Query('to') to?: string) {
+    const staff = requireRole(this.auth, authHeader, ['ADMIN', 'VENDEDOR']);
+    return this.appointments.summary(staff, { from, to });
+  }
+
   @Get('products')
   products(@Headers('authorization') authHeader: string, @Query('q') q?: string) {
     const staff = requireRole(this.auth, authHeader, ['ADMIN', 'VENDEDOR']);
