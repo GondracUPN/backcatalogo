@@ -2005,17 +2005,31 @@ export class AdminController {
       : { sale_type: asSaleType('PROMOCION'), discount: discount.toFixed(2), final_price: String(finalPrice) };
 
     // Filas de inventario afectadas: la principal y las unidades agrupadas bajo su SKU.
-    const groupRows = (await this.stagedRepo.find({ where: { status: 'published' as any } }))
+    // Antes se leían TODAS las filas publicadas en cada guardado. Con un SKU simple se prefiltra en la
+    // base de datos por las notas que lo mencionan; el filtro exacto por linkedMainSku sigue aquí.
+    const simpleSku = /^[A-Za-z0-9.-]+$/.test(String(product.sku || ''));
+    const groupRows = (await this.stagedRepo.find({
+      where: simpleSku
+        ? { status: 'published' as any, notes: ILike(`%${product.sku}%`) }
+        : { status: 'published' as any },
+    }))
       .filter((row) => String(parseNotes(row.notes)?.linkedMainSku || '') === product.sku);
     const affected = [...stagedRows, ...groupRows];
+    // Fecha en que el producto entró en promoción (para ordenar el modal de promociones).
+    // Cambiar solo el descuento de una promoción vigente conserva la fecha original.
+    const mainNotes = parseNotes(mainStaged?.notes) || {};
+    const alreadyPromo = String(product.sale_type || '').toUpperCase() === 'PROMOCION';
+    // Promociones anteriores a este campo: su última actualización es la mejor aproximación.
+    const previousSince = mainNotes.promotionSince || (product.updated_at ? new Date(product.updated_at).toISOString() : null);
+    const promotionSince = remove ? null : (alreadyPromo && previousSince) || new Date().toISOString();
 
     await this.productRepo.manager.transaction(async (mgr) => {
       await mgr.update(CatalogProduct, { id: product.id }, patch);
       for (const row of affected) {
         const notes = parseNotes(row.notes) || {};
         const nextNotes = remove
-          ? { ...notes, saleType: 'VENTA_SIMPLE', discount: null, discountMode: null, finalPrice: null }
-          : { ...notes, saleType: 'PROMOCION', discount, discountMode: mode, finalPrice };
+          ? { ...notes, saleType: 'VENTA_SIMPLE', discount: null, discountMode: null, finalPrice: null, promotionSince: null }
+          : { ...notes, saleType: 'PROMOCION', discount, discountMode: mode, finalPrice, promotionSince };
         await mgr.update(StagedProduct, { id: row.id }, { ...patch, sale_type: patch.sale_type as any, notes: stringifyNotes(nextNotes) });
       }
     });
@@ -2028,6 +2042,7 @@ export class AdminController {
       mode: remove ? null : mode,
       finalPrice,
       finalPriceWithIgv: finalPrice === null ? null : +(finalPrice * 1.18).toFixed(2),
+      promotionSince,
     };
   }
 
@@ -2913,13 +2928,25 @@ export class AdminController {
     if (!Number.isFinite(salePrice) || salePrice < 0) throw new BadRequestException('invalid sale price');
     const soldAt = saleDateValue(body?.saleDate, new Date(current.sold_at));
     if (!soldAt) throw new BadRequestException('invalid sale date');
+    // Lugar de entrega: opcional; sin el campo se conserva el guardado.
+    let salePlaceType: string | null = current.sale_place_type ?? null;
+    let saleLocation: string | null = current.sale_location ?? null;
+    if (body?.salePlaceType !== undefined) {
+      const raw = String(body.salePlaceType || '').trim();
+      salePlaceType = ['almacen', 'otro'].includes(raw) ? raw : null;
+      saleLocation = salePlaceType === 'otro' ? (normalizeSaleLocation(body?.saleLocation) || null) : null;
+      if (salePlaceType === 'otro' && !saleLocation) throw new BadRequestException('Escribe el lugar donde se entregó');
+      if (salePlaceType === 'almacen' && current.owner_user_id != null) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
+    }
     const rows = await mgr.query(
       `UPDATE sold_records
        SET sale_price = $1,
-           sold_at = $2
-       WHERE id = $3
+           sold_at = $2,
+           sale_place_type = $3,
+           sale_location = $4
+       WHERE id = $5
        RETURNING *`,
-      [salePrice, soldAt, saleId],
+      [salePrice, soldAt, salePlaceType, saleLocation, saleId],
     );
     // TypeORM/pg devuelve [filas, cantidad] para UPDATE ... RETURNING.
     const updated = (Array.isArray(rows[0]) ? rows[0] : rows)[0];
@@ -2936,7 +2963,8 @@ export class AdminController {
       title = String(titleRows?.[0]?.product_title || '').trim();
     }
     // El formulario solo envía el día; se compara en hora de Lima para no
-    // reenviar a Servicios una venta cuyo día no cambió.
+    // reenviar a Servicios una venta cuyo día no cambió. El lugar de entrega no
+    // viaja a Servicios: cambiarlo solo no genera ningún envío.
     const limaDay = (value: Date) => new Date(value.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
     const changed = Number(current.sale_price) !== salePrice
       || limaDay(new Date(current.sold_at)) !== limaDay(soldAt);

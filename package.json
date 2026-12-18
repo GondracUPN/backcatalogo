@@ -27,7 +27,7 @@
     "audit:photo-urls": "ts-node src/scripts/audit-photo-urls.ts",
     "test:photo-review": "ts-node src/tests/photo-review.test.ts",
     "test:sales-analytics": "ts-node src/tests/sales-analytics.test.ts",
-    "test:sales-sync-edit": "ts-node src/tests/sales-sync-edit.test.ts",
+    "test:sales-sync-edit": "ts-node src/tests/sales-sync-edit.test.ts && ts-node src/tests/sale-edit-place.test.ts",
     "test:appointments": "ts-node src/tests/appointments.test.ts",
     "test:reservations": "ts-node src/tests/reservations.test.ts",
     "test:sellers": "ts-node src/tests/sellers.test.ts && ts-node src/tests/seller-permissions.test.ts",

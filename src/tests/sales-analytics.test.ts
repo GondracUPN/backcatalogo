@@ -21,10 +21,10 @@ async function main() {
     (await pg.query(sql, values)).rows as any[];
   const db = { query };
   await pg.exec(`CREATE TABLE "User"(id int PRIMARY KEY,username text,role text,can_view_service_inventory boolean);
-    CREATE TABLE products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text UNIQUE,title text);
+    CREATE TABLE products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text UNIQUE,title text,status text DEFAULT 'listed',stock int DEFAULT 1);
     CREATE TABLE staged_products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text,source_id uuid,title text,category text,owner_user_id int,status text,stock int,created_at timestamptz DEFAULT now());
-    CREATE TABLE catalog_public(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,images jsonb,is_published boolean,created_at timestamptz DEFAULT now());
-    CREATE TABLE sold_records(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,sku text,product_title text,sale_price numeric,exchange_rate numeric,owner_user_id int,sold_at timestamptz,customer_kind text,sale_place_type text,sale_location text,customer_phone text);
+    CREATE TABLE catalog_public(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,images jsonb,is_published boolean,category text,created_at timestamptz DEFAULT now());
+    CREATE TABLE sold_records(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,sku text,product_title text,sale_price numeric,exchange_rate numeric,owner_user_id int,sold_at timestamptz,customer_kind text,sale_place_type text,sale_location text,customer_phone text,quantity int NOT NULL DEFAULT 1);
     CREATE TABLE purchase_requests(id uuid DEFAULT gen_random_uuid(),owner_user_id int,status text,created_at timestamptz);
     INSERT INTO "User" VALUES(7,'Vendedor Ana','VENDEDOR',false),(8,'Vendedor Luis','VENDEDOR',false),(9,'Inventario compartido','VENDEDOR',true),(10,'Ayudante de Ana','VENDEDOR',false);
   `);
@@ -59,10 +59,17 @@ async function main() {
     (7,'entregada','2026-10-20T10:00:00-05:00'),(7,'nueva','2026-10-20T11:00:00-05:00'),
     (7,'entregada','2026-10-19T10:00:00-05:00'),(8,'entregada','2026-10-20T10:00:00-05:00');
     INSERT INTO staged_products(sku,title,category,owner_user_id,status,stock,created_at) VALUES
-    ('SKU-7','Modelo 7','iphone',7,'published',1,now()-interval '61 days'),
-    ('SKU-8','Modelo 8','iphone',8,'published',1,now()-interval '31 days');
-    INSERT INTO products(sku,title) VALUES('SKU-7','Modelo 7'),('SKU-8','Modelo 8');
+    ('SKU-7','MacBook Pro M4','macbook',7,'published',1,now()-interval '61 days'),
+    ('SKU-7-AVAILABLE','MacBook Air M3','macbook',7,'published',1,now()-interval '61 days'),
+    ('SKU-7-OLD','MacBook Air M1','macbook',7,'published',1,now()-interval '200 days'),
+    ('SKU-7-EMPTY','iPad Air','ipad',7,'published',1,now()-interval '45 days'),
+    ('SKU-8','Cable USB-C','accesorios',8,'published',2,now()-interval '31 days');
+    INSERT INTO products(sku,title,stock) SELECT sku,title,CASE WHEN sku = 'SKU-7-EMPTY' THEN 0 ELSE stock END FROM staged_products;
     INSERT INTO catalog_public(product_id,is_published) SELECT id,true FROM products;
+    UPDATE sold_records SET sku = 'HISTORICAL-M1', product_title = 'MacBook Pro M1' WHERE sale_price = 500;
+    UPDATE sold_records SET product_id = (SELECT id FROM products WHERE sku = 'SKU-7-AVAILABLE') WHERE sale_price = 1000;
+    UPDATE sold_records SET sku = ' sku-7-old ', sold_at = '2026-04-15' WHERE sale_price = 9000;
+    UPDATE sold_records SET quantity = 3 WHERE owner_user_id = 8;
   `);
   const auth = {
     verifyToken: (token: string) => {
@@ -126,13 +133,21 @@ async function main() {
     { bucket: '2026-10-20T00:00', sales: 2, revenue: 1500 },
   ]);
   const products = await controller.products('Bearer seller', from, to, '8');
+  assert.equal(products.items.length, 1);
   assert.equal(products.items[0].units, 2);
-  assert.equal(products.items[0].category, 'iphone');
+  assert.equal(products.items[0].category, 'macbook');
+  assert.equal(products.items[0].model, 'MacBook');
+  assert.equal(products.items[0].revenue, 1500);
+  const accessories = await controller.products('Bearer other', from, to);
+  assert.equal(accessories.items[0].model, 'Accesorios');
+  assert.equal(accessories.items[0].units, 3);
   const channels = await controller.channels('Bearer seller', from, to, '8');
   assert.equal(channels.items[0].location, 'OWN_CHANNEL');
   const stock = await controller.stock('Bearer seller', 'all');
   assert.equal(stock.active, 1);
   assert.equal(stock.over60, 1);
+  assert.deepEqual(stock.items.map((item: any) => item.sku), ['SKU-7-AVAILABLE']);
+  assert.deepEqual((await controller.stock('Bearer other')).items.map((item: any) => item.sku), ['SKU-8']);
   for (const payload of [summary, timeline, products, channels, stock]) {
     const encoded = JSON.stringify(payload);
     assert.ok(!encoded.includes('customer_phone'));
@@ -182,8 +197,7 @@ async function main() {
   // Visitas a los productos del vendedor externo.
   await new AnalyticsEvents1745000000000().up({ query } as any);
   await new SellerTrafficIndexes1792455300000().up({ query } as any);
-  await pg.exec(`ALTER TABLE products ADD COLUMN status text, ADD COLUMN stock int;
-    ALTER TABLE catalog_public ADD COLUMN slug text;`);
+  await pg.exec(`ALTER TABLE catalog_public ADD COLUMN slug text;`);
   const [p7] = await query(`SELECT id FROM products WHERE sku = 'SKU-7'`);
   const [p8] = await query(`SELECT id FROM products WHERE sku = 'SKU-8'`);
   const event = (type: string, at: string, extra: Record<string, unknown> = {}) =>
@@ -208,7 +222,7 @@ async function main() {
   const traffic: any = await legacy.sellerTraffic('Bearer seller', from, to);
   assert.equal(traffic.totals.views.current, 3);
   assert.equal(traffic.totals.interest, 1);
-  assert.deepEqual(traffic.items.map((item: any) => item.sku), ['SKU-7']);
+  assert.deepEqual(traffic.items.filter((item: any) => item.views > 0).map((item: any) => item.sku), ['SKU-7']);
   assert.equal(traffic.items[0].views, 3);
   assert.equal(new Date(traffic.items[0].last_view).toISOString(), '2026-10-25T18:00:00.000Z');
   assert.equal(traffic.items[0].top_source, 'search'); // empate 1-1: orden alfabético estable
@@ -228,6 +242,7 @@ async function main() {
   assert.equal(((await legacy.sellerTraffic('Bearer admin', from, to, '7')) as any).totals.views.current, 3);
   const sellers = await controller.sellers('Bearer admin', from, to);
   assert.equal(sellers.items.length, 2);
+  assert.deepEqual(sellers.items.map((item: any) => item.active), [1, 1]);
   assert.equal(
     (sellers.items.find((item: any) => item.owner_id === 7) as any).revenue,
     1500,

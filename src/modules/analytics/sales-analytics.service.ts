@@ -16,6 +16,22 @@ const metric = (current: number, previous: number) => ({
   change: previousChange(current, previous),
 });
 
+// El ID de una venta agrupada puede ser el de la publicación principal.
+// Si hay SKU, identifica la unidad vendida sin afectar a las demás del grupo.
+const unsoldStock = (hasSales: boolean) => `
+  st.status IN ('published','listed') AND st.stock > 0
+  AND COALESCE(pub.is_published, st.status = 'published')
+  AND (p.id IS NULL OR (p.status = 'listed' AND p.stock > 0))
+  ${hasSales ? `AND (st.category IS NOT DISTINCT FROM 'accesorios' OR NOT EXISTS (
+    SELECT 1 FROM sold_records sold
+    WHERE sold.owner_user_id IS NOT DISTINCT FROM st.owner_user_id
+      AND (
+        NULLIF(lower(btrim(sold.sku)), '') = NULLIF(lower(btrim(st.sku)), '')
+        OR (NULLIF(btrim(sold.sku), '') IS NULL AND sold.product_id IN (p.id, st.source_id))
+      )
+  ))` : ''}
+`;
+
 @Injectable()
 export class SalesAnalyticsService {
   constructor(private readonly db: DataSource) {}
@@ -172,20 +188,39 @@ export class SalesAnalyticsService {
     return {
       items: await this.db.query(
         `
-      WITH scoped AS (
+      WITH families(category, model, pattern) AS (
+        VALUES
+          ('macbook', 'MacBook', 'mac[[:space:]]*book'),
+          ('macmini', 'Mac mini', 'mac[[:space:]]*mini'),
+          ('imac', 'iMac', 'imac'),
+          ('ipad', 'iPad', 'ipad'),
+          ('iphone', 'iPhone', 'iphone'),
+          ('watch', 'Apple Watch', '(apple[[:space:]]*)?watch'),
+          ('airpods', 'AirPods', 'airpods?'),
+          ('accesorios', 'Accesorios', 'accesorios?|cargador|cable|funda|protector|adaptador|correa'),
+          ('otros', 'Otros', 'otros')
+      ), scoped AS (
         SELECT * FROM sold_records WHERE sold_at >= $1 AND sold_at < $2
           AND ($4::boolean OR owner_user_id IS NOT DISTINCT FROM $3::int)
-      ) SELECT COALESCE(NULLIF(p.title,''),NULLIF(s.product_title,''),'Sin modelo') AS model,
-        COALESCE(st.category,'Sin categoría') AS category,count(*)::int AS units,
+      ) SELECT COALESCE(f.model, 'Otros') AS model,
+        COALESCE(f.category, 'otros') AS category,sum(s.quantity)::int AS units,
         sum(s.sale_price)::float8 AS revenue,
         avg(EXTRACT(EPOCH FROM(s.sold_at-pub.first_published_at))/86400)
           FILTER(WHERE pub.first_published_at<=s.sold_at)::float8 AS average_days_to_sale,
         count(*) FILTER(WHERE pub.first_published_at<=s.sold_at)::int AS dated_sales
       FROM scoped s
       LEFT JOIN products p ON p.sku=s.sku
-      LEFT JOIN LATERAL (SELECT category FROM staged_products st WHERE st.sku=s.sku AND st.owner_user_id IS NOT DISTINCT FROM s.owner_user_id LIMIT 1) st ON true
-      LEFT JOIN catalog_public pub ON pub.product_id=p.id
-      GROUP BY 1,2 ORDER BY revenue DESC LIMIT 50`,
+      LEFT JOIN LATERAL (
+        SELECT category FROM staged_products st
+        WHERE st.sku = s.sku AND st.owner_user_id IS NOT DISTINCT FROM s.owner_user_id
+        ORDER BY st.created_at DESC, st.id LIMIT 1
+      ) st ON true
+      LEFT JOIN catalog_public pub ON pub.product_id=COALESCE(p.id, s.product_id)
+      LEFT JOIN families f ON COALESCE(
+        NULLIF(btrim(st.category), ''), NULLIF(btrim(pub.category), ''),
+        NULLIF(btrim(s.product_title), ''), btrim(p.title)
+      ) ~* ('^(' || f.pattern || ')([^[:alnum:]]|$)')
+      GROUP BY 1,2 ORDER BY revenue DESC, model`,
         [range.from, range.to, scope.owner, scope.all],
       ),
     };
@@ -208,6 +243,7 @@ export class SalesAnalyticsService {
   }
 
   async stock(scope: SalesScope) {
+    const saleTable = await this.has('sold_records');
     const items = await this.db.query(
       `
       SELECT st.id,st.sku,st.title,st.category,st.stock,st.created_at,
@@ -216,9 +252,8 @@ export class SalesAnalyticsService {
       FROM staged_products st
       LEFT JOIN products p ON p.sku=st.sku
       LEFT JOIN catalog_public pub ON pub.product_id=p.id
-      WHERE st.status IN ('published','listed') AND st.stock>0
+      WHERE ${unsoldStock(saleTable)}
         AND ($2::boolean OR st.owner_user_id IS NOT DISTINCT FROM $1::int)
-        AND COALESCE(pub.is_published,st.status='published')
       ORDER BY st.created_at,st.id`,
       [scope.owner, scope.all],
     );
@@ -261,8 +296,7 @@ export class SalesAnalyticsService {
       `WITH sales AS (${aggregate}), stock AS (
       SELECT st.owner_user_id,count(*)::int AS active FROM staged_products st
         LEFT JOIN products p ON p.sku=st.sku LEFT JOIN catalog_public pub ON pub.product_id=p.id
-        WHERE st.status IN ('published','listed') AND st.stock>0
-          AND COALESCE(pub.is_published,st.status='published') GROUP BY st.owner_user_id
+        WHERE ${unsoldStock(saleTable)} GROUP BY st.owner_user_id
     ) SELECT u.id AS owner_id,u.username,COALESCE(s.sales,0)::int AS sales,
       COALESCE(s.revenue,0)::float8 AS revenue,COALESCE(s.previous_revenue,0)::float8 AS previous_revenue,
       COALESCE(st.active,0)::int AS active,${saleTable ? '(SELECT max(last.sold_at) FROM sold_records last WHERE last.owner_user_id=u.id)' : 'NULL::timestamptz'} AS last_sale
