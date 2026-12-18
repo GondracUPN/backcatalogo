@@ -17,10 +17,17 @@ export const EVENT_TYPES = [
   'click_deliveries',
   'start_order_request',
   'complete_order_request',
+  // Experiencia de compra y SEO (clics comerciales; un clic no es una venta).
+  'click_cta',
+  'click_budget',
+  'click_delivery_quote',
+  'click_map',
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 
 const ID = /^[A-Za-z0-9-]{8,64}$/;
+const EXPERIENCE_CODE = /^p[01]d[01]h[01]f[01]$/;
+const BUDGET_KEY = /^[a-z0-9-]{2,24}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const SEARCH_HOSTS = /(^|\.)(google|bing|yahoo|duckduckgo|ecosia|yandex|baidu)\./i;
@@ -119,9 +126,13 @@ export function cleanEvent(raw: any, context: { consent: boolean; sessionId?: un
     device,
     // Solo datos públicos y ubicaciones conocidas; no se acepta metadata arbitraria.
     metadata: {
-      placement: ['hero', 'header', 'floating', 'card', 'product', 'product_mobile', 'contact', 'footer', 'home', 'no_results'].includes(raw?.source) ? raw.source : null,
+      placement: ['hero', 'header', 'floating', 'card', 'product', 'product_mobile', 'contact', 'footer', 'home', 'no_results', 'home_deals', 'home_budget', 'home_location', 'product_delivery', 'cart', 'faq'].includes(raw?.source) ? raw.source : null,
       product_title: text(raw?.product_title, 200),
       sku: text(raw?.sku, 80),
+      // Qué mejoras estaban activas (p. ej. «p1d0h1f0») y qué botón o rango se pulsó.
+      experience: EXPERIENCE_CODE.test(String(raw?.experience || '')) ? String(raw.experience) : null,
+      cta: ['view_catalog', 'view_offers', 'view_macbooks', 'whatsapp'].includes(raw?.cta) ? raw.cta : null,
+      budget: BUDGET_KEY.test(String(raw?.budget || '')) ? String(raw.budget) : null,
     },
   };
 }

@@ -26,6 +26,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
 import { AppointmentsModule } from './appointments/appointments.module';
 import { ReservationsModule } from './reservations/reservations.module';
 import { SellersModule } from './sellers/sellers.module';
+import { ExperienceModule } from './experience/experience.module';
 import * as dotenv from 'dotenv';
 import { databaseUrl } from '../utils/database-url';
 
@@ -57,6 +58,7 @@ const url = databaseUrl();
     AppointmentsModule,
     ReservationsModule,
     SellersModule,
+    ExperienceModule,
   ],
 })
 export class AppModule {}
