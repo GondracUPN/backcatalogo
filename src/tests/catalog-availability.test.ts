@@ -4,6 +4,19 @@ import { familyKey, isSellable, publicAvailability } from '../utils/catalog-fami
 import { CartController } from '../modules/cart/cart.controller';
 
 const controller = new CatalogController({} as any, {} as any, {} as any, {} as any);
+
+// «Otros» no incluye los accesorios: tienen su propia categoría.
+let listWhere: any;
+const listing = new CatalogController({ find: async ({ where }: any) => { listWhere = where; return []; } } as any, {} as any, {} as any, {} as any);
+(listing as any).hydratePublicRows = async () => [];
+const categoryFilters = (async () => {
+  await listing.list(undefined, 'otros');
+  assert.ok(listWhere.category.child.value.includes('accesorios'), 'Otros excluye accesorios');
+  assert.ok(!listWhere.category.child.value.includes('otros'));
+  await listing.list(undefined, 'accesorios');
+  assert.equal(listWhere.category, 'accesorios');
+})();
+categoryFilters.catch((error) => { console.error(error); process.exitCode = 1; });
 const compact = (controller as any).compactRow.bind(controller);
 const pub = { id: 'pub-1', product_id: 'prod-1', slug: 'macbook-test', category: 'macbook', is_published: true, images: [] } as any;
 const product = { id: 'prod-1', sku: 'MS-1', title: 'MacBook Test', price: 1000, status: 'listed', stock: 1, sale_type: 'VENTA_SIMPLE' } as any;

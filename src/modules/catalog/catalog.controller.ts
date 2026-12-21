@@ -16,9 +16,12 @@ type PublicSeller = PublicSellerContact;
 
 type HydratedRow = { pub: CatalogPublic; product?: CatalogProduct; staged?: StagedProduct; availability: PublicAvailability };
 
+// Categorías con página propia; todo lo demás se agrupa en «Otros».
+const OWN_CATEGORIES = ['macbook', 'ipad', 'iphone', 'watch', 'accesorios'];
+
 function publicCategoryGroup(value: unknown) {
   const category = String(value || '').trim().toLowerCase();
-  return ['macbook', 'ipad', 'iphone', 'watch', 'accesorios'].includes(category) ? category : 'otros';
+  return OWN_CATEGORIES.includes(category) ? category : 'otros';
 }
 
 @Controller('catalog')
@@ -292,7 +295,7 @@ export class CatalogController {
   async list(@Query('q') q?: string, @Query('category') category?: string) {
     const where: any = { is_published: true };
     if (category === 'otros') {
-      where.category = Not(In(['macbook', 'ipad', 'iphone', 'watch']));
+      where.category = Not(In(OWN_CATEGORIES));
     } else if (category) {
       where.category = category;
     }
@@ -438,7 +441,7 @@ export class CatalogController {
     // se hidrataba dos veces y se repetían producto, staged y reservas.
     const category = publicCategoryGroup(pub.category);
     const sameCategory = published.filter((row) => category === 'otros'
-      ? row.category != null && !['macbook', 'ipad', 'iphone', 'watch'].includes(row.category) // igual que Not(In(...)) en SQL
+      ? row.category != null && !OWN_CATEGORIES.includes(row.category) // igual que Not(In(...)) en SQL
       : row.category === pub!.category);
     const siblings = await this.hydratePublicRows(sameCategory, [pub.product_id]);
     const own = siblings.find(row => row.pub.id === pub!.id);

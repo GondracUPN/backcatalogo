@@ -730,6 +730,11 @@ export class AdminController {
       }
       if ('notes' in patch) patch.notes = JSON.stringify(carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(staged.notes), { sku: staged.sku }));
       Object.assign(patch, accessoryFields(body, parseNotes(patch.notes ?? staged.notes) || {}));
+      // Datos comerciales editados aquí: los siguientes envíos de Servicios ya no los reemplazan.
+      const edited = ['title', 'price', 'product_condition', 'presentation'].some((key) => key in patch);
+      if (/^acc-/i.test(String(staged.sku || '')) && (edited || ('notes' in patch && parseNotes(staged.notes)?.accessoryEdited === true))) {
+        patch.notes = JSON.stringify({ ...(parseNotes(patch.notes ?? staged.notes) || {}), accessoryEdited: true });
+      }
     }
     const saleType = String(patch.sale_type ?? staged.sale_type ?? '').toUpperCase();
     const patchNotes = parseNotes(patch.notes ?? staged.notes);

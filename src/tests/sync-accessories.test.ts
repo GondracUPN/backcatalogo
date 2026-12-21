@@ -95,6 +95,26 @@ async function main() {
     assert.equal(relinked[0].id, 'desvinculada');
     assert.equal(relinked[0].source_id, stores.get(CatalogProduct)!.find((row) => row.sku === 'acc-lot-555').id, 'queda vinculada al producto');
     assert.equal(relinked[0].stock, 2);
+    // Fichas creadas con precio 0 (retiro preventivo) y nunca editadas en el panel: al enviarlas mandan los datos de Servicios.
+    const rowsOf = (sku: string) => [CatalogProduct, StagedProduct].map((type) => stores.get(type)!.find((row) => row.sku === sku));
+    const seed = (sku: string, values: any, notes: any = {}) => {
+      stores.get(CatalogProduct)!.push({ id: 'p-' + sku, sku, ...values });
+      stores.get(StagedProduct)!.push({ id: 's-' + sku, source_id: 'p-' + sku, sku, status: 'hidden', images: [], notes: JSON.stringify(notes), ...values });
+    };
+    const old = { title: 'Nombre viejo', price: '0.00', product_condition: 'Usado', presentation: null };
+    p.legacySkus = []; p.stock = 64; p.title = 'Cargador 20W'; p.price = '65'; p.productCondition = 'nuevo';
+    seed('acc-lot-423', old); p.sku = 'acc-lot-423'; await sync('zero-price');
+    for (const row of rowsOf(p.sku)) assert.deepEqual([row.price, row.title, row.product_condition, row.stock], ['65', 'Cargador 20W', 'Nuevo', 64]);
+    p.price = '70'; p.title = 'Cargador 20W USB-C'; p.productCondition = 'usado'; await sync('source-change');
+    for (const row of rowsOf(p.sku)) assert.deepEqual([row.price, row.title, row.product_condition], ['70', 'Cargador 20W USB-C', 'Usado']);
+    p.selected = false; p.price = '0'; await sync('withdraw-draft');
+    for (const row of rowsOf(p.sku)) assert.equal(row.price, '70', 'retirar no borra el precio');
+    // Editada en el panel: conserva sus datos, salvo un precio 0 inválido.
+    p.selected = true; p.price = '65'; p.productCondition = 'nuevo';
+    seed('acc-lot-700', { ...old, price: '80.00' }, { salePrice: 80 }); p.sku = 'acc-lot-700'; await sync('edited');
+    for (const row of rowsOf(p.sku)) assert.deepEqual([row.price, row.title, row.product_condition], ['80.00', 'Nombre viejo', 'Usado']);
+    seed('acc-lot-701', old, { salePrice: 0 }); p.sku = 'acc-lot-701'; await sync('edited-zero');
+    for (const row of rowsOf(p.sku)) assert.deepEqual([row.price, row.title], ['65', 'Nombre viejo']);
     p.sku = 'svc-99'; await assert.rejects(sync('invalid'));
     console.log('accessory snapshots: auth, idempotency, stock, privacy, withdrawal and restore passed');
   } finally {
