@@ -198,7 +198,10 @@ export class SyncController implements OnModuleInit {
 
   // Snapshot del mismo inventario comercial, con autorización compartida y SKU estable.
   // Solo este namespace admite actualizaciones sobre una publicación existente.
-  private async syncAccessory(idemKey: string, p: any) {
+  private async syncAccessory(idemKey: string, p: any, updateFields?: unknown) {
+    const editable = ['title', 'price', 'productCondition'];
+    // Campos cuyo valor de Servicios quedó aplicado; Servicios mantiene pendientes los demás.
+    let appliedFields: string[] = [];
     const sku = String(p?.sku || '');
     if (!/^acc-(?:ref-\d+-[a-f0-9]{16}|lot-\d+)$/.test(sku)
       || typeof p.selected !== 'boolean' || !Number.isSafeInteger(p.stock) || p.stock < 0
@@ -260,30 +263,47 @@ export class SyncController implements OnModuleInit {
       const manuallyPublished = p.selected && publication?.is_published === true && previousStaged?.status === ('published' as any);
       const stock = p.selected ? Math.max(0, p.stock - pending) : 0;
       const status = manuallyPublished ? 'listed' : 'draft';
-      const rawCondition = String(previousStaged?.product_condition || existing?.product_condition || p.productCondition || '').toLowerCase();
+      // Una ficha que nunca se guardó ni publicó desde el panel no tiene datos propios: mandan los de Servicios.
+      // updateStaged marca notes.accessoryEdited; las fichas anteriores a esa marca guardan notes.salePrice.
+      const storedNotes = this.parseNotes(previousStaged?.notes);
+      const editedHere = Boolean(publication) || previousStaged?.status === ('published' as any)
+        || storedNotes?.accessoryEdited === true || storedNotes?.salePrice !== undefined;
+      const followSource = p.selected && !editedHere;
+      // Reenvío manual: Servicios indica qué cambió allí y solo eso reemplaza lo editado en el panel.
+      const follows = (field: string) => followSource || (p.selected && Array.isArray(updateFields) && updateFields.includes(field));
+      appliedFields = editable.filter(follows);
+      // Un precio 0 guardado (retiros preventivos, fichas antiguas) nunca es una edición válida.
+      const priceFor = (stored: unknown) => (!follows('price') && Number(stored) > 0 ? String(stored) : p.selected ? String(p.price) : String(stored ?? p.price));
+      // La oferta mínima no puede superar el precio (misma regla que el panel).
+      const minOfferFor = (row: { min_offer_price?: string | null } | null) =>
+        follows('price') && Number(row?.min_offer_price) > Number(p.price) ? { min_offer_price: String(p.price) } : {};
+      const storedCondition = previousStaged?.product_condition || existing?.product_condition;
+      const rawCondition = String((follows('productCondition') && p.productCondition) || storedCondition || p.productCondition || '').trim().toLowerCase();
       const condition = /open\s*box/.test(rawCondition) ? 'Open Box' : /^(nuevo|sellado)$/.test(rawCondition) ? 'Nuevo' : 'Usado';
       const presentation = rawCondition === 'sellado' ? 'sellado' : null;
       // Recupera los títulos genéricos producidos por el editor antiguo; conserva nombres personalizados.
       const originalTitle = String(p.title || '').trim();
-      const productTitle = !existing?.title || /^accesorios$/i.test(existing.title.trim()) ? originalTitle : existing.title;
-      const stagedTitle = !previousStaged?.title || /^accesorios$/i.test(previousStaged.title.trim()) ? originalTitle : previousStaged.title;
-      // El catálogo conserva precio, tipo de venta, notas y fotos editados aquí.
+      const productTitle = follows('title') || !existing?.title || /^accesorios$/i.test(existing.title.trim()) ? originalTitle : existing.title;
+      const stagedTitle = follows('title') || !previousStaged?.title || /^accesorios$/i.test(previousStaged.title.trim()) ? originalTitle : previousStaged.title;
+      // El catálogo conserva precio, título, estado, tipo de venta, notas y fotos editados aquí.
       await products.upsert({ ...(existing || {}), id, sku,
-        title: productTitle, price: existing?.price ?? String(p.price), stock, status,
+        title: productTitle, price: priceFor(existing?.price), stock, status,
         sale_type: existing?.sale_type || 'VENTA_SIMPLE',
         product_condition: condition as any,
-        presentation: existing?.presentation ?? presentation,
+        presentation: follows('productCondition') ? presentation : existing?.presentation ?? presentation,
+        ...minOfferFor(existing),
       }, { conflictPaths: ['sku'] });
       // Solo la lista de Servicios se actualiza aquí: notes.modelosCompatibles (edición manual) viaja intacta en el spread.
       const servicesModels = Array.isArray(p.modelosCompatibles) ? { servicesModelosCompatibles: sanitizeCompatibleModels(p.modelosCompatibles) } : {};
       const notes = JSON.stringify({ ...(this.parseNotes(previousStaged?.notes) || { tipo: 'accesorios', productCondition: condition }), ...servicesModels, accessorySourceTitle: originalTitle, costoCompraUnitario: accessoryUnitCost(p.costoCompraUnitario), accessoryLotIds: accessoryLotIds(sku, p.legacySkus), ...(Number.isSafeInteger(p.accessoryCode) && p.accessoryCode > 0 ? { accessoryCode: p.accessoryCode } : {}) });
       const stagedValues = { source_id: id, sku,
-        title: stagedTitle, price: previousStaged?.price ?? String(p.price), stock,
+        title: stagedTitle, price: priceFor(previousStaged?.price), stock,
         status: (manuallyPublished ? 'published' : p.selected ? 'draft' : 'hidden') as any,
         category: previousStaged?.category || 'accesorios', images: previousStaged?.images || [], notes,
         sale_type: previousStaged?.sale_type || 'VENTA_SIMPLE',
         product_condition: condition,
-        presentation: previousStaged?.presentation ?? presentation,
+        presentation: follows('productCondition') ? presentation : previousStaged?.presentation ?? presentation,
+        ...minOfferFor(previousStaged),
       };
       // Actualiza la fila existente por su id (y la vuelve a vincular al producto); si no hay, la crea.
       if (previousStaged) await staged.update({ id: previousStaged.id }, stagedValues);
@@ -309,7 +329,7 @@ export class SyncController implements OnModuleInit {
         });
       } catch {}
     }
-    return { ok: true, accessorySnapshot: true };
+    return { ok: true, accessorySnapshot: true, appliedFields };
   }
 
   @Post('product')
@@ -319,11 +339,11 @@ export class SyncController implements OnModuleInit {
     @Body() body: any,
     @Headers('x-sync-secret') syncSecret?: string,
     @Headers('authorization') authorization?: string,
-  ): Promise<{ ok: boolean; accessorySnapshot?: boolean; productAccessoriesUpdated?: boolean; idempotent?: boolean; skipped?: string; published?: boolean; previouslyPublished?: boolean; sold?: boolean; merged?: boolean }> {
+  ): Promise<{ ok: boolean; accessorySnapshot?: boolean; appliedFields?: string[]; productAccessoriesUpdated?: boolean; idempotent?: boolean; skipped?: string; published?: boolean; previouslyPublished?: boolean; sold?: boolean; merged?: boolean }> {
     requireSyncSecret({ secret: syncSecret, authorization });
     if (!idemKey) throw new UnauthorizedException('missing idempotency key');
 
-    if (body?.event === 'accessory.snapshot') return this.syncAccessory(idemKey, body.product);
+    if (body?.event === 'accessory.snapshot') return this.syncAccessory(idemKey, body.product, body.updateFields);
     // Antes del atajo idempotente genérico: Servicios exige productAccessoriesUpdated en cada confirmación.
     if (body?.event === 'product.accessories.updated') return this.syncProductAccessories(idemKey, body.product);
 

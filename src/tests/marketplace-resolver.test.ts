@@ -159,6 +159,20 @@ async function main() {
     const removedLink = await getLink('4444400004');
     assert.equal(removedLink.status, 409, 'deleting a product preserves an association tombstone');
     assert.equal(((await removedLink.json()) as any).code, 'LISTING_PRODUCT_REMOVED');
+    // Accesorio: Facebook tiene ACC-16 y el producto guarda el lote 509.
+    await pg.exec(`INSERT INTO products VALUES ('eeeeeeee-1111-4111-8111-111111111111','acc-lot-509','Cable USB-C',25,NULL,'listed',3,'VENTA_SIMPLE',NULL,NULL,NULL,NULL);
+      INSERT INTO catalog_public VALUES ('eeeeeeee-1111-4111-8111-111111111111','cable-usb-c',true);
+      INSERT INTO staged_products VALUES ('ffffffff-1111-4111-8111-111111111111','eeeeeeee-1111-4111-8111-111111111111','acc-lot-509','published','VENTA_SIMPLE',NULL,'{"accessoryCode":16}',NULL);`);
+    const accToken = auth.signToken({ sub: 6, username: 'acc_admin', role: 'ADMIN' });
+    const accessory = await (await get({ sku: 'ACC-16' }, accToken)).json() as any;
+    assert.equal(accessory.product.url, 'https://www.macsomenos.com/product/cable-usb-c');
+    await failure({ sku: 'ACC-509' }, 404, accToken);
+    await failure({ sku: 'ACC-1' }, 404, accToken);
+    const accLink = { listingId: '5555500005', url: accessory.product.url, title: 'Cable USB-C', price: '25' };
+    assert.equal((await postLink({ ...accLink, sku: 'ACC-17' }, accToken)).status, 409);
+    assert.equal((await postLink({ ...accLink, sku: 'ACC-16' }, accToken)).status, 201);
+    assert.equal((await getLink('5555500005', { sku: 'ACC-16' }, accToken)).status, 200);
+    assert.equal((await getLink('5555500005', { sku: 'ACC-17' }, accToken)).status, 409);
     const benchmarkToken = auth.signToken({ sub: 3, username: 'benchmark_admin', role: 'ADMIN' });
     const samples: number[] = [];
     for (let i = 0; i < 20; i++) {

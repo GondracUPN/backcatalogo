@@ -126,6 +126,8 @@ export async function sellerTraffic(db: Db, range: Range, owner: number) {
       views: { current: views, previous: previousViews, change: change(views, previousViews) },
       sessions: rows.reduce((total, row) => total + row.sessions, 0),
       interest: rows.reduce((total, row) => total + row.whatsapp + row.add_to_cart, 0),
+      whatsapp: rows.reduce((total, row) => total + row.whatsapp, 0),
+      addToCart: rows.reduce((total, row) => total + row.add_to_cart, 0),
       productsViewed: rows.filter((row) => row.views > 0).length,
       products: rows.length,
       lastView,

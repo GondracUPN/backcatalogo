@@ -1,3 +1,4 @@
+import { accessoryCodeFrom, accessoryCodeSql } from '../../utils/accessory-sku';
 import { BadRequestException, Body, ConflictException, Controller, Get, Header, Headers, HttpException, NotFoundException, Param, Post, Query } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -59,6 +60,14 @@ export class MarketplaceResolverController {
     return id;
   }
 
+  /** Facebook recibe el código comercial (ACC-16); el producto guarda el identificador de lote (acc-lot-509). */
+  private async hasAccessoryCode(storedSku: string, value: string) {
+    const code = accessoryCodeFrom(value);
+    if (!code || !/^acc-/i.test(storedSku)) return false;
+    const rows = await this.products.manager.query(`SELECT 1 FROM staged_products st WHERE st.sku = $1 AND ${accessoryCodeSql('st')} = $2 LIMIT 1`, [storedSku, code]);
+    return rows.length > 0;
+  }
+
   private ensureLinks() {
     if (!this.linksReady) this.linksReady = (async () => {
       await this.products.manager.query(`CREATE TABLE IF NOT EXISTS marketplace_listing_links (
@@ -86,7 +95,7 @@ export class MarketplaceResolverController {
     const link = rows[0];
     if (!link) throw new NotFoundException('Listing is not linked');
     if (!link.product_id) throw new ConflictException({ code: 'LISTING_PRODUCT_REMOVED', message: 'El equipo vinculado a este anuncio fue eliminado. No se asociará a otro equipo automáticamente.' });
-    const sameSku = typeof query.sku === 'string' && skuCandidates(query.sku).includes(link.sku);
+    const sameSku = typeof query.sku === 'string' && (skuCandidates(query.sku).includes(link.sku) || await this.hasAccessoryCode(link.sku, query.sku));
     const sameProduct = typeof query.productId === 'string' && query.productId === link.product_id;
     const sameTitlePrice = typeof query.title === 'string' && typeof query.price === 'string'
       && normalizedMarketplaceTitle(query.title) === link.title_key && query.price === link.price;
@@ -117,7 +126,7 @@ export class MarketplaceResolverController {
     const pubs = await this.products.manager.query('SELECT product_id FROM catalog_public WHERE slug = $1 AND is_published = true', [slug]);
     if (!pubs[0]) throw new NotFoundException('Published product not found');
     const resolved = await this.resolve(authorization, { productId: pubs[0].product_id });
-    if (!skuCandidates(sku).includes(resolved.product.sku) || resolved.product.url !== url) throw new ConflictException('Product URL and SKU do not agree');
+    if ((!skuCandidates(sku).includes(resolved.product.sku) && !(await this.hasAccessoryCode(resolved.product.sku, sku))) || resolved.product.url !== url) throw new ConflictException('Product URL and SKU do not agree');
     if (!resolved.product.available) throw new ConflictException('Product is unavailable');
     await this.ensureLinks();
     const rows = await this.products.manager.query(`INSERT INTO marketplace_listing_links
@@ -153,6 +162,11 @@ export class MarketplaceResolverController {
     if (query.sku !== undefined) {
       params = [skuCandidates(text(query.sku, 'sku', 100))];
       predicate = 'p.sku = ANY($1::text[])';
+      const code = accessoryCodeFrom(query.sku);
+      if (code) {
+        params.push(code);
+        predicate = `(p.sku = ANY($1::text[]) OR (p.sku ~* '^acc-(ref|lot)-' AND ${accessoryCodeSql('s')} = $2))`;
+      }
     } else if (query.productId !== undefined) {
       const id = text(query.productId, 'productId', 36);
       if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id)) throw new BadRequestException('Invalid productId');

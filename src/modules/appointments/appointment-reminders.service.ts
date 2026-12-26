@@ -1,3 +1,4 @@
+import { withCommercialSkus } from '../../utils/accessory-sku';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { whatsappAlertsConfig } from '../cart/whatsapp-alerts.service';
@@ -56,8 +57,9 @@ export class AppointmentRemindersService implements OnModuleInit, OnModuleDestro
         RETURNING a.id, n.kind AS kind, a.scheduled_at, a.customer_name, a.customer_contact, a.product_title, a.sku, a.note,
           a.appointment_type, a.delivery_location, a.reminders->n.kind AS reminder`);
         const rows = Array.isArray(result[0]) ? result[0] : result;
-        const row = rows[0];
-        if (!row) break;
+        if (!rows[0]) break;
+        // El aviso lleva el código comercial; si no se puede consultar, sale con el SKU guardado.
+        const [row] = await withCommercialSkus((sql, params) => this.db.query(sql, params), [rows[0]]).catch(() => [rows[0]]);
         const kind = row.kind as ReminderKind;
         const attempts = Number(row.reminder.attempts);
         if (new Date(row.scheduled_at).getTime() <= Date.now()) {

@@ -14,6 +14,7 @@ type SaleSyncSource = {
   accesorios_stock_ids?: number[] | null;
   accesorios_stock_revision?: number | null;
   quantity?: number | string | null;
+  delivery_cost?: number | string | null;
 };
 
 export type ConfirmacionAccesoriosStock = {
@@ -109,6 +110,8 @@ export class SalesSyncService implements OnModuleInit {
       // El receptor antiguo lo exige aun para anulaciones, aunque no lo usa.
       exchangeRate: Number(sale.exchange_rate || (eventType === 'sale.cancelled' ? 1 : 0)),
       soldAt: sale.sold_at ? new Date(sale.sold_at).toISOString() : new Date().toISOString(),
+      // Entrega cobrada al cliente: viaja aparte y nunca se suma a `amount`.
+      ...(sale.delivery_cost != null || eventType === 'sale.updated' ? { deliveryCost: sale.delivery_cost == null ? null : Number(sale.delivery_cost) } : {}),
       // Selección de accesorios de stock guardada con la venta. Solo viaja en el alta:
       // Servicios confirma los marcados y libera los demás. [] = no se entrega ninguno.
       // Accesorio suelto vendido por unidades: Servicios descuenta esa cantidad (amount es el importe total).
@@ -191,7 +194,7 @@ export class SalesSyncService implements OnModuleInit {
   }
 
   /**
-   * Avisa a Servicios de una venta editada (precio o fecha). Si el alta aún no
+   * Avisa a Servicios de una venta editada (precio, fecha o entrega cobrada). Si el alta aún no
    * llegó, basta con reenviarla con los datos nuevos; si ya llegó, se manda
    * `sale.updated`. Las ventas anteriores a la sincronización no se tocan.
    */
@@ -203,10 +206,10 @@ export class SalesSyncService implements OnModuleInit {
     // Sin esto, un reenvío del alta (p. ej. tras un rechazo) llevaría el precio viejo.
     const result = await this.dataSource.query(
       `UPDATE sale_sync_events
-          SET payload = payload || jsonb_build_object('amount', $2::numeric, 'soldAt', $3::text), updated_at = now()
+          SET payload = payload || jsonb_build_object('amount', $2::numeric, 'soldAt', $3::text, 'deliveryCost', $4::numeric), updated_at = now()
         WHERE sale_id = $1 AND event_type = 'sale.created'
         RETURNING id, status`,
-      [sale.id, amount, soldAt],
+      [sale.id, amount, soldAt, sale.delivery_cost ?? null],
     );
     const rows = Array.isArray(result[0]) ? result[0] : result;
     const created = rows[0];

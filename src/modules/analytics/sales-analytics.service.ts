@@ -1,7 +1,9 @@
+import { commercialSkuSql } from '../../utils/accessory-sku';
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Range } from './analytics.service';
 import { assertStoreOwner, SalesScope } from '../../utils/sales-scope';
+import { saleDestinations } from '../../utils/sale-place';
 import { ensureSellerProfilesTable } from '../sellers/seller-profiles.store';
 
 const previousChange = (current: number, previous: number) =>
@@ -227,8 +229,18 @@ export class SalesAnalyticsService {
   }
 
   async channels(range: Range, scope: SalesScope) {
-    if (!(await this.has('sold_records'))) return { items: [] };
+    if (!(await this.has('sold_records'))) return { items: [], destinations: [] };
+    // to_jsonb: delivery_cost se crea al abrir el panel de ventas; aquí puede no existir todavía.
+    const delivered = await this.db.query(
+      `SELECT s.sale_location AS text, count(*)::int AS sales, COALESCE(sum(s.sale_price),0)::float8 AS revenue,
+        COALESCE(sum((to_jsonb(s)->>'delivery_cost')::numeric),0)::float8 AS delivery
+      FROM sold_records s
+      WHERE s.sale_place_type = 'otro' AND s.sold_at >= $1 AND s.sold_at < $2 AND ($4::boolean OR s.owner_user_id IS NOT DISTINCT FROM $3::int)
+      GROUP BY 1`,
+      [range.from, range.to, scope.owner, scope.all],
+    );
     return {
+      destinations: saleDestinations(delivered),
       items: await this.db.query(
         `
       SELECT COALESCE(sale_place_type,'sin_especificar') AS place_type,
@@ -246,7 +258,7 @@ export class SalesAnalyticsService {
     const saleTable = await this.has('sold_records');
     const items = await this.db.query(
       `
-      SELECT st.id,st.sku,st.title,st.category,st.stock,st.created_at,
+      SELECT st.id,${commercialSkuSql('st')} AS sku,st.title,st.category,st.stock,st.created_at,
         EXTRACT(EPOCH FROM(now()-st.created_at))/86400 AS age_days,
         pub.first_published_at
       FROM staged_products st

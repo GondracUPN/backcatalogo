@@ -1,3 +1,4 @@
+import { commercialSkuSql } from '../../utils/accessory-sku';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { CleanEvent } from './event-ingest';
@@ -26,6 +27,14 @@ export function parseRange(fromRaw?: string, toRaw?: string, groupRaw?: string):
   const length = to.getTime() - from.getTime();
   return { from, to, prevFrom: new Date(from.getTime() - length), prevTo: from, group };
 }
+
+/**
+ * Un clic en WhatsApp desde un equipo lleva su producto; el del mensaje genérico (cabecera,
+ * botón flotante, contacto…) no. Son intereses distintos y se cuentan por separado.
+ */
+const CART = `event_type = 'add_to_cart'`;
+const WA_PRODUCT = `event_type = 'click_whatsapp' AND (product_id IS NOT NULL OR product_slug IS NOT NULL)`;
+const WA_GENERAL = `event_type = 'click_whatsapp' AND product_id IS NULL AND product_slug IS NULL`;
 
 const pct = (part: number, total: number) => (total > 0 ? +((part / total) * 100).toFixed(1) : null);
 const change = (current: number, previous: number) => (previous > 0 ? +(((current - previous) / previous) * 100).toFixed(1) : current > 0 ? null : 0);
@@ -67,7 +76,10 @@ export class AnalyticsService {
          count(DISTINCT visitor_id)::int AS visitors,
          count(*) FILTER (WHERE event_type = 'page_view' AND NOT consent)::int AS anonymous_page_views,
          count(*) FILTER (WHERE event_type = 'click_whatsapp')::int AS whatsapp,
-         count(*) FILTER (WHERE event_type = 'add_to_cart')::int AS add_to_cart,
+         count(*) FILTER (WHERE ${WA_PRODUCT})::int AS whatsapp_product,
+         count(*) FILTER (WHERE ${WA_GENERAL})::int AS whatsapp_general,
+         count(*) FILTER (WHERE event_type = 'click_delivery_quote')::int AS delivery_quotes,
+         count(*) FILTER (WHERE ${CART})::int AS add_to_cart,
          count(*) FILTER (WHERE event_type = 'start_order_request')::int AS start_request,
          count(*) FILTER (WHERE event_type = 'search_product')::int AS searches
        FROM analytics_events WHERE occurred_at >= $1 AND occurred_at < $2`,
@@ -99,17 +111,35 @@ export class AnalyticsService {
     return { ...ev, interest: ev.whatsapp + ev.add_to_cart, requests, confirmed, delivered, salesRecorded, salesAmount };
   }
 
+  /**
+   * Personas (sesiones que aceptaron analíticas) según lo más lejos que llegaron: cada una cuenta
+   * una sola vez, aunque pulse varias veces o use varios botones.
+   */
+  private async intentSessions(from: Date, to: Date) {
+    const [row] = await this.db.query(
+      `SELECT count(*) FILTER (WHERE cart)::int AS cart,
+              count(*) FILTER (WHERE NOT cart AND product)::int AS whatsapp_product,
+              count(*) FILTER (WHERE NOT cart AND NOT product)::int AS whatsapp_general
+         FROM (SELECT bool_or(${CART}) AS cart, bool_or(${WA_PRODUCT}) AS product
+                 FROM analytics_events
+                WHERE session_id IS NOT NULL AND event_type IN ('add_to_cart','click_whatsapp') AND occurred_at >= $1 AND occurred_at < $2
+                GROUP BY session_id) s`,
+      [from, to],
+    );
+    return row as { cart: number; whatsapp_product: number; whatsapp_general: number };
+  }
+
   // ---------- Resumen temporal ----------
   async overview(range: Range) {
     const { from, to, prevFrom, prevTo, group } = range;
-    const [current, previous, series, hours, weekdays, categories, devices] = await Promise.all([
+    const [current, previous, series, hours, weekdays, categories, devices, people] = await Promise.all([
       this.totals(from, to),
       this.totals(prevFrom, prevTo),
       this.db.query(
         `WITH buckets AS (
            SELECT generate_series(date_trunc($3, $1::timestamptz AT TIME ZONE '${TZ}'), date_trunc($3, ($2::timestamptz - interval '1 millisecond') AT TIME ZONE '${TZ}'), ('1 ' || $3)::interval) AS bucket
          ), ev AS (
-           SELECT date_trunc($3, occurred_at AT TIME ZONE '${TZ}') AS bucket, event_type, session_id, visitor_id
+           SELECT date_trunc($3, occurred_at AT TIME ZONE '${TZ}') AS bucket, event_type, session_id, visitor_id, product_id, product_slug
              FROM analytics_events WHERE occurred_at >= $1 AND occurred_at < $2
          )
          SELECT to_char(b.bucket, 'YYYY-MM-DD"T"HH24:MI') AS bucket,
@@ -117,7 +147,9 @@ export class AnalyticsService {
                 count(ev.event_type) FILTER (WHERE ev.event_type = 'view_product')::int AS product_views,
                 count(DISTINCT ev.session_id)::int AS sessions,
                 count(DISTINCT ev.visitor_id)::int AS visitors,
-                count(ev.event_type) FILTER (WHERE ev.event_type IN ('click_whatsapp','add_to_cart'))::int AS interest
+                count(*) FILTER (WHERE ${CART})::int AS add_to_cart,
+                count(*) FILTER (WHERE ${WA_PRODUCT})::int AS whatsapp_product,
+                count(*) FILTER (WHERE ${WA_GENERAL})::int AS whatsapp_general
            FROM buckets b LEFT JOIN ev ON ev.bucket = b.bucket
           GROUP BY b.bucket ORDER BY b.bucket`,
         [from, to, group],
@@ -145,11 +177,12 @@ export class AnalyticsService {
            FROM analytics_events WHERE event_type = 'page_view' AND occurred_at >= $1 AND occurred_at < $2 GROUP BY 1 ORDER BY 2 DESC`,
         [from, to],
       ),
+      this.intentSessions(from, to),
     ]);
 
     const hourly = Array.from({ length: 24 }, (_, hour) => ({ hour, n: hours.find((h: any) => h.hour === hour)?.n || 0 }));
     const daily = Array.from({ length: 7 }, (_, i) => ({ dow: i + 1, n: weekdays.find((d: any) => d.dow === i + 1)?.n || 0 }));
-    const keys = ['page_views', 'product_views', 'sessions', 'visitors', 'interest', 'requests', 'confirmed', 'delivered', 'salesRecorded', 'salesAmount', 'searches'] as const;
+    const keys = ['page_views', 'product_views', 'sessions', 'visitors', 'interest', 'add_to_cart', 'whatsapp_product', 'whatsapp_general', 'delivery_quotes', 'requests', 'confirmed', 'delivered', 'salesRecorded', 'salesAmount', 'searches'] as const;
     const comparison = Object.fromEntries(keys.map((key) => [key, { current: current[key], previous: previous[key], change: change(current[key], previous[key]) }]));
     return {
       range: { from: from.toISOString(), to: to.toISOString(), prevFrom: prevFrom.toISOString(), prevTo: prevTo.toISOString(), group },
@@ -162,6 +195,7 @@ export class AnalyticsService {
       peakWeekday: daily.reduce((best, d) => (d.n > best.n ? d : best), { dow: -1, n: 0 }),
       categories: categories.map((c: any) => ({ ...c, change: change(c.current, c.previous) })),
       devices,
+      people,
     };
   }
 
@@ -196,7 +230,7 @@ export class AnalyticsService {
          SELECT lower(sku) AS sku, count(*)::int AS sales, COALESCE(sum(sale_price),0)::float AS amount
            FROM sold_records WHERE owner_user_id IS NULL AND sold_at >= $1 AND sold_at < $2 GROUP BY 1
        )` : ''}
-       SELECT p.id, p.title, p.sku, p.stock, p.status, p.sale_type,
+       SELECT p.id, p.title, COALESCE(${commercialSkuSql('s')}, p.sku) AS sku, p.stock, p.status, p.sale_type,
               COALESCE(cp.category, s.category) AS category, cp.slug, cp.is_published,
               s.owner_user_id,
               COALESCE(ev.views, 0) AS views, COALESCE(ev.unique_sessions, 0) AS unique_sessions,
@@ -207,7 +241,7 @@ export class AnalyticsService {
               ${hasSold ? 'COALESCE(sd.sales,0) AS sales, COALESCE(sd.amount,0) AS sales_amount' : '0 AS sales, 0 AS sales_amount'}
          FROM products p
          LEFT JOIN catalog_public cp ON cp.product_id = p.id
-         LEFT JOIN LATERAL (SELECT category, owner_user_id FROM staged_products WHERE sku = p.sku ORDER BY updated_at DESC LIMIT 1) s ON true
+         LEFT JOIN LATERAL (SELECT sku, notes, category, owner_user_id FROM staged_products WHERE sku = p.sku ORDER BY updated_at DESC LIMIT 1) s ON true
          LEFT JOIN ev ON ev.product_id = p.id
          ${hasRequests ? 'LEFT JOIN rq ON rq.product_id = p.id' : ''}
          ${hasSold ? 'LEFT JOIN sd ON sd.sku = lower(p.sku)' : ''}
@@ -241,9 +275,11 @@ export class AnalyticsService {
       const map = new Map<string, any>();
       for (const item of items) {
         const k = key(item);
-        const agg = map.get(k) || { key: k, views: 0, interest: 0, requests: 0, confirmed: 0, sold: 0, salesAmount: 0, products: 0 };
+        const agg = map.get(k) || { key: k, views: 0, interest: 0, whatsapp: 0, addToCart: 0, requests: 0, confirmed: 0, sold: 0, salesAmount: 0, products: 0 };
         agg.views += item.views;
         agg.interest += item.interest;
+        agg.whatsapp += item.whatsapp;
+        agg.addToCart += item.add_to_cart;
         agg.requests += item.requests;
         agg.confirmed += item.confirmed;
         agg.sold += item.sold;
@@ -268,9 +304,9 @@ export class AnalyticsService {
   /** Publicados con stock que no tuvieron vistas en el periodo. */
   private async withoutMovement(from: Date, to: Date) {
     return this.db.query(
-      `SELECT p.id, p.title, p.sku, cp.category, cp.slug
+      `SELECT p.id, p.title, COALESCE(${commercialSkuSql('s')}, p.sku) AS sku, cp.category, cp.slug
          FROM catalog_public cp JOIN products p ON p.id = cp.product_id
-         LEFT JOIN LATERAL (SELECT category, owner_user_id FROM staged_products WHERE sku = p.sku ORDER BY updated_at DESC LIMIT 1) s ON true
+         LEFT JOIN LATERAL (SELECT sku, notes, category, owner_user_id FROM staged_products WHERE sku = p.sku ORDER BY updated_at DESC LIMIT 1) s ON true
         WHERE cp.is_published AND p.stock > 0 AND p.status <> 'sold' AND s.owner_user_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM analytics_events e WHERE e.product_id = p.id AND e.event_type = 'view_product' AND e.occurred_at >= $1 AND e.occurred_at < $2)
         ORDER BY cp.created_at ASC LIMIT 30`,
@@ -319,7 +355,7 @@ export class AnalyticsService {
     const sold = Math.max(t.delivered, 0);
     const stages = [
       { key: 'views', label: 'Visualización', n: t.product_views, note: 'Vistas de fichas de producto' },
-      { key: 'interest', label: 'Interés', n: t.interest, note: 'Clics en WhatsApp y añadidos al carrito' },
+      { key: 'cart', label: 'Carrito', n: t.add_to_cart, note: 'Equipos añadidos al carrito' },
       { key: 'requests', label: 'Solicitud', n: t.requests, note: 'Solicitudes de compra enviadas' },
       { key: 'confirmed', label: 'Confirmación', n: t.confirmed, note: 'Solicitudes confirmadas por el personal' },
       { key: 'sold', label: 'Venta', n: sold, note: 'Solicitudes entregadas' },
@@ -331,7 +367,7 @@ export class AnalyticsService {
       lost: i ? Math.max(0, stages[i - 1].n - stage.n) : null,
     }));
     const biggestDrop = withRates.slice(1).reduce<any>((worst, stage) => (stage.fromPrevious !== null && (worst === null || stage.fromPrevious < worst.fromPrevious) ? stage : worst), null);
-    return { stages: withRates, biggestDrop, salesRecorded: { n: t.salesRecorded, amount: t.salesAmount } };
+    return { stages: withRates, biggestDrop, whatsapp: { product: t.whatsapp_product, general: t.whatsapp_general, deliveryQuotes: t.delivery_quotes }, salesRecorded: { n: t.salesRecorded, amount: t.salesAmount } };
   }
 
   // ---------- Procedencia ----------
@@ -362,7 +398,9 @@ export class AnalyticsService {
                 count(*)::int AS visits,
                 count(DISTINCT l.session_id)::int AS sessions,
                 (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND e.event_type = 'view_product' AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS product_views,
-                (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND e.event_type IN ('click_whatsapp','add_to_cart') AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS interest,
+                (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND ${CART} AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS add_to_cart,
+                (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND ${WA_PRODUCT} AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS whatsapp_product,
+                (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND ${WA_GENERAL} AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS whatsapp_general,
                 (SELECT count(*) FROM analytics_events e WHERE e.session_id = ANY(array_agg(l.session_id)) AND e.event_type = 'complete_order_request' AND e.occurred_at >= $1 AND e.occurred_at < $2)::int AS requests
            FROM landings l
           GROUP BY 1, 2, 3 ORDER BY visits DESC LIMIT 30`,

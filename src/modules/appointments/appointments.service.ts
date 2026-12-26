@@ -1,3 +1,4 @@
+import { accessoryCodeFrom, commercialSkuSql, withCommercialSkus } from '../../utils/accessory-sku';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { normalizeCustomerContact } from '../../utils/customer-contact';
@@ -151,7 +152,7 @@ export class AppointmentsService {
     const items = await this.rows(`SELECT ${COLUMNS} FROM appointments WHERE ${where.join(' AND ')}
       ORDER BY scheduled_at ${status === 'scheduled' ? 'ASC' : 'DESC'} NULLS LAST, id LIMIT 500`, params);
     // Los avisos por WhatsApp solo existen para las citas de Macsomenos (sin dueño independiente).
-    return { items, remindersEnabled: ownerUserIdForStaff(staff) === null };
+    return { items: await withCommercialSkus((sql, values = []) => this.rows(sql, values), items), remindersEnabled: ownerUserIdForStaff(staff) === null };
   }
 
   /** Conteo por estado del dueño (opcionalmente por rango de fecha de la cita) y porcentaje de cada resultado. */
@@ -171,11 +172,12 @@ export class AppointmentsService {
   async searchProducts(staff: StaffPayload, q: string) {
     const term = String(q ?? '').trim().slice(0, 100);
     if (term.length < 2) return { items: [] as any[] };
-    const like = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    const rows = await this.rows(`SELECT s.id, s.sku, s.title, s.status, p.id AS catalog_product_id
+    const code = accessoryCodeFrom(term);
+    const like = `%${(code ? `ACC-${code}` : term).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const rows = await this.rows(`SELECT s.id, ${commercialSkuSql('s')} AS sku, s.title, s.status, p.id AS catalog_product_id
       FROM staged_products s LEFT JOIN products p ON p.sku = s.sku
       WHERE s.owner_user_id IS NOT DISTINCT FROM $1 AND s.status NOT IN ('sold', 'hidden')
-        AND (s.title ILIKE $2 ESCAPE '\\' OR s.sku ILIKE $2 ESCAPE '\\')
+        AND (s.title ILIKE $2 ESCAPE '\\' OR ${commercialSkuSql('s')} ILIKE $2 ESCAPE '\\')
       ORDER BY s.updated_at DESC LIMIT 20`, [ownerUserIdForStaff(staff), like]);
     return { items: rows };
   }

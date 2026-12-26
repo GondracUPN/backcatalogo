@@ -251,7 +251,7 @@ async function main() {
     assert.equal(calls.length, before);
     assert.equal((await reminder(pendingAppt.id, 'day_before')).state, 'skipped');
     // Buscador de productos: incluye publicados, excluye vendidos/ocultos, escapa comodines y respeta el dueño.
-    await pg.exec(`CREATE TABLE staged_products (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), sku text, title text, status text, owner_user_id int NULL, updated_at timestamptz DEFAULT now());
+    await pg.exec(`CREATE TABLE staged_products (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), sku text, title text, status text, category text, notes text, owner_user_id int NULL, updated_at timestamptz DEFAULT now());
       CREATE TABLE products (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), sku text UNIQUE);
       INSERT INTO products (sku) VALUES ('PUB-1');
       INSERT INTO staged_products (sku, title, status, owner_user_id) VALUES
@@ -266,6 +266,17 @@ async function main() {
     assert.equal((await service.searchProducts(admin, '%%')).items.length, 0, 'el comodín no coincide con todo');
     assert.deepEqual((await service.searchProducts(seller, 'macbook')).items.map((i: any) => i.sku), ['OTHER-1']);
     assert.equal((await service.searchProducts(admin, 'm')).items.length, 0);
+    // Accesorios: el lote 509 es interno; se busca, se muestra y se agenda como ACC-16.
+    await pg.exec(`INSERT INTO staged_products (sku, title, status, category, notes) VALUES
+      ('acc-lot-509', 'Cable USB-C', 'published', 'accesorios', '{"tipo":"accesorios","accessoryCode":16}'),
+      ('acc-lot-16', 'Hub USB', 'published', 'accesorios', '{"accessoryCode":7}')`);
+    for (const term of ['ACC-16', 'acc 16', 'acc16', 'SKU ACC-16', 'cable']) {
+      assert.deepEqual((await service.searchProducts(admin, term)).items.map((i: any) => i.sku), ['ACC-16'], term);
+    }
+    assert.equal((await service.searchProducts(admin, '509')).items.length, 0, 'el número de lote no es un código');
+    const oldAccessory = await service.create(admin, { ...input, sku: 'acc-lot-509', scheduledAt: inDays(2) });
+    assert.equal((await service.list(admin, {})).items.find((i: any) => i.id === oldAccessory.id).sku, 'ACC-16', 'las citas ya guardadas también');
+    await query(`DELETE FROM appointments WHERE id = $1`, [oldAccessory.id]);
 
     // Listado: agendadas desde hace 7 días; vencidas viejas fuera, realizadas más recientes primero.
     const oldOne = await service.create(admin, { ...input, scheduledAt: inDays(1) });

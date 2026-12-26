@@ -1,3 +1,4 @@
+import { mallForPlace } from '../modules/delivery/delivery-cost';
 import { exactPointMatch, locationKey, type PointLike } from '../modules/delivery/location-matching';
 
 /** Lugares fijos del selector «Lugar de venta», con su escritura correcta. */
@@ -7,10 +8,33 @@ export const FREQUENT_SALE_PLACE_MIN = 10;
 
 const FIXED_BY_KEY = new Map<string, string>(FIXED_SALE_LOCATIONS.map((name) => [locationKey(name), name]));
 
-/** Recorta el texto y corrige «delivery»/«SHALOM» a «Delivery»/«Shalom». */
+/** Recorta el texto y corrige «delivery»/«SHALOM»/«CC Jockey Plaza» a su nombre oficial. */
 export function normalizeSaleLocation(value: unknown): string {
   const text = String(value ?? '').trim().replace(/\s+/g, ' ');
-  return FIXED_BY_KEY.get(locationKey(text)) || text;
+  return FIXED_BY_KEY.get(locationKey(text)) || mallForPlace(text)?.name || text;
+}
+
+export type SaleDestination = { name: string; kind: 'mall' | 'shalom' | 'other' | 'unknown'; sales: number; revenue: number; delivery: number };
+
+/** Ventas entregadas fuera del almacén, agrupadas por destino. «Delivery» a secas no dice a dónde se llevó. */
+export function saleDestinations(rows: Array<{ text: unknown; sales: unknown; revenue: unknown; delivery: unknown }>): SaleDestination[] {
+  const groups = new Map<string, SaleDestination & { top: number }>();
+  for (const row of rows) {
+    const text = normalizeSaleLocation(row.text);
+    const kind = !text || text === 'Delivery' ? 'unknown' : text === 'Shalom' ? 'shalom' : mallForPlace(text) ? 'mall' : 'other';
+    const key = kind === 'unknown' ? '' : locationKey(text) || text;
+    const sales = Number(row.sales) || 0;
+    const group = groups.get(key) || { name: kind === 'unknown' ? 'Delivery sin destino anotado' : text, kind, sales: 0, revenue: 0, delivery: 0, top: sales };
+    // Mismo lugar escrito de varias formas: se muestra la más usada.
+    if (kind === 'other' && sales > group.top) Object.assign(group, { name: text, top: sales });
+    group.sales += sales;
+    group.revenue += Number(row.revenue) || 0;
+    group.delivery += Number(row.delivery) || 0;
+    groups.set(key, group);
+  }
+  return Array.from(groups.values())
+    .map(({ top: _top, ...group }) => group)
+    .sort((a, b) => b.sales - a.sales || b.revenue - a.revenue || a.name.localeCompare(b.name, 'es'));
 }
 
 /**

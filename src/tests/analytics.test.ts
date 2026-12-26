@@ -1,6 +1,8 @@
 import { strict as assert } from 'assert';
 import { classifySource, cleanEvent } from '../modules/analytics/event-ingest';
-import { extractModels, extractStorage, parseRange } from '../modules/analytics/analytics.service';
+import { PGlite } from '@electric-sql/pglite';
+import { AnalyticsService, extractModels, extractStorage, parseRange } from '../modules/analytics/analytics.service';
+import { AnalyticsEvents1745000000000 } from '../migrations/1745000000000-AnalyticsEvents';
 
 const now = new Date('2026-10-14T20:00:00Z');
 
@@ -56,7 +58,49 @@ console.log('analytics.test.ts ok');
 const contact = cleanEvent({ type: 'click_whatsapp', source: 'card', product_title: 'MacBook Air', sku: 'MBA-001', utmSource: 'Instagram', utmMedium: 'social', utmCampaign: 'equipos', phone: '999999999', conversation: 'privada', metadata: { phone: '999999999' } }, { consent: false, now })!;
 assert.equal(contact.source, null);
 assert.equal(contact.utm_source, 'instagram');
-assert.deepEqual(contact.metadata, { placement: 'card', product_title: 'MacBook Air', sku: 'MBA-001' });
+assert.deepEqual(contact.metadata, { placement: 'card', product_title: 'MacBook Air', sku: 'MBA-001', experience: null, cta: null, budget: null });
 assert.equal(contact.visitor_id, null);
 assert.equal(cleanEvent({ type: 'click_whatsapp', source: 'arbitrary' }, { consent: false, now })!.metadata!.placement, null);
 for (const type of ['click_reviews', 'click_deliveries', 'click_category']) assert.ok(cleanEvent({ type }, { consent: false, now }));
+
+// Carrito, WhatsApp desde un equipo y WhatsApp genérico se cuentan por separado (con SQL real).
+void (async () => {
+  const pg = new PGlite();
+  try {
+    await new AnalyticsEvents1745000000000().up({ query: (sql: string) => pg.query(sql) } as any);
+    const service = new AnalyticsService({ query: async (sql: string, values?: unknown[]) => (await pg.query(sql, values as any[])).rows } as any);
+    const product = '11111111-1111-1111-1111-111111111111';
+    const add = async (type: string, sessionId: string | null, extra: Record<string, unknown> = {}) =>
+      service.insert([cleanEvent({ type, ...extra }, { consent: Boolean(sessionId), sessionId, now })!]);
+    await add('page_view', 'sesion-0001', { landing: true, utmSource: 'facebook', utmMedium: 'cpc' });
+    await add('click_whatsapp', 'sesion-0001', { productId: product });
+    await add('add_to_cart', 'sesion-0001', { productId: product }); // también usó el carrito: cuenta como carrito
+    await add('click_whatsapp', 'sesion-0002', { productSlug: 'macbook-air' });
+    await add('click_whatsapp', 'sesion-0002'); // equipo + genérico: cuenta como equipo
+    for (let i = 0; i < 3; i += 1) await add('click_whatsapp', 'sesion-0003', { source: 'floating' }); // la misma persona, 3 clics
+    await add('click_whatsapp', null); // sin consentimiento: clic sin persona
+    await add('click_delivery_quote', null);
+
+    const range = parseRange('2026-10-14T00:00:00Z', '2026-10-15T00:00:00Z', 'day');
+    const overview: any = await service.overview(range);
+    const now_ = (key: string) => overview.comparison[key].current;
+    assert.deepEqual([now_('add_to_cart'), now_('whatsapp_product'), now_('whatsapp_general'), now_('delivery_quotes')], [1, 2, 5, 1]);
+    assert.deepEqual(overview.people, { cart: 1, whatsapp_product: 1, whatsapp_general: 1 });
+    const sum = (key: string) => overview.series.reduce((total: number, point: any) => total + point[key], 0);
+    assert.deepEqual([sum('add_to_cart'), sum('whatsapp_product'), sum('whatsapp_general')], [1, 2, 5]);
+
+    const funnel: any = await service.funnel(range);
+    assert.deepEqual(funnel.stages.map((stage: any) => stage.key), ['views', 'cart', 'requests', 'confirmed', 'sold']);
+    assert.equal(funnel.stages[1].n, 1, 'WhatsApp ya no infla el embudo');
+    assert.deepEqual(funnel.whatsapp, { product: 2, general: 5, deliveryQuotes: 1 });
+
+    const campaign: any = (await service.sources(range)).campaigns[0];
+    assert.deepEqual([campaign.add_to_cart, campaign.whatsapp_product, campaign.whatsapp_general], [1, 1, 0]);
+    console.log('analytics.test.ts: intereses separados ok');
+  } finally {
+    await pg.close();
+  }
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

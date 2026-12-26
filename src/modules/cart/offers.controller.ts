@@ -16,28 +16,15 @@ export class OffersController {
     @InjectRepository(OfferAttempt) private offerAttempts: Repository<OfferAttempt>,
   ) {}
 
-  private async refreshSessionCart(req: any, cartId: string) {
-    if (!req?.session || !cartId) return;
-    const items = await this.cartItems.find({ where: { cart_id: cartId }, order: { created_at: 'ASC' as any } });
-    req.session.cartItems = items.map((it) => ({
-      id: it.id,
-      product_id: it.product_id,
-      qty: it.qty,
-      offer_price: it.offer_price ?? null,
-    }));
-  }
-
   private extractCartId(req: any, header?: string, body?: any, query?: any) {
     const byBody = body?.cartId || body?.cart_id;
     const byQuery = query?.cartId || query?.cart_id;
     const byHeader = header;
     const byCookie = req?.cookies?.cart_id;
-    const bySession = req?.session?.cartId;
     if (byBody) return String(byBody);
     if (byQuery) return String(byQuery);
     if (byHeader) return String(byHeader);
     if (byCookie) return String(byCookie);
-    if (bySession) return String(bySession);
     return '';
   }
 
@@ -73,7 +60,6 @@ export class OffersController {
     if (!productId) throw new BadRequestException('missing productId');
     if (!cartId) throw new BadRequestException('missing cartId');
     if (!fingerprint) throw new BadRequestException('missing fingerprint');
-    req.session.cartId = cartId;
 
     const attempt = await this.findAttempt(productId, cartId, fingerprint);
     const blocked = Boolean(attempt?.blocked);
@@ -92,7 +78,6 @@ export class OffersController {
     const fingerprint = this.extractFingerprint(req, xFingerprint, body, undefined);
     if (!cartId) throw new BadRequestException('missing cartId');
     if (!fingerprint) throw new BadRequestException('missing fingerprint');
-    req.session.cartId = cartId;
     const productId = String(body?.productId || '');
     if (!productId) throw new BadRequestException('missing productId');
     const offerNum = Number(body?.offer);
@@ -136,7 +121,6 @@ export class OffersController {
       existing.qty = Math.max(1, Number(existing.qty || 1));
       existing.offer_price = String(offer);
       await this.cartItems.save(existing);
-      await this.refreshSessionCart(req, cartId);
       return { ok: true, item: existing, blocked: false, attemptsRemaining: Math.max(0, MAX_ATTEMPTS - Number(attempt?.attempts || 0)) };
     }
 
@@ -148,7 +132,6 @@ export class OffersController {
       console.error('[offers] failed to persist cart item', { cartId, productId, offer });
       throw new BadRequestException('cart save failed');
     }
-    await this.refreshSessionCart(req, cartId);
     return { ok: true, item: created, blocked: false, attemptsRemaining: Math.max(0, MAX_ATTEMPTS - Number(attempt?.attempts || 0)) };
   }
 }

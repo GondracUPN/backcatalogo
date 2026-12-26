@@ -22,7 +22,7 @@ async function main() {
   const db = { query };
   await pg.exec(`CREATE TABLE "User"(id int PRIMARY KEY,username text,role text,can_view_service_inventory boolean);
     CREATE TABLE products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text UNIQUE,title text,status text DEFAULT 'listed',stock int DEFAULT 1);
-    CREATE TABLE staged_products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text,source_id uuid,title text,category text,owner_user_id int,status text,stock int,created_at timestamptz DEFAULT now());
+    CREATE TABLE staged_products(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),sku text,source_id uuid,title text,category text,notes text,owner_user_id int,status text,stock int,created_at timestamptz DEFAULT now());
     CREATE TABLE catalog_public(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,images jsonb,is_published boolean,category text,created_at timestamptz DEFAULT now());
     CREATE TABLE sold_records(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),product_id uuid,sku text,product_title text,sale_price numeric,exchange_rate numeric,owner_user_id int,sold_at timestamptz,customer_kind text,sale_place_type text,sale_location text,customer_phone text,quantity int NOT NULL DEFAULT 1);
     CREATE TABLE purchase_requests(id uuid DEFAULT gen_random_uuid(),owner_user_id int,status text,created_at timestamptz);
@@ -143,11 +143,12 @@ async function main() {
   assert.equal(accessories.items[0].units, 3);
   const channels = await controller.channels('Bearer seller', from, to, '8');
   assert.equal(channels.items[0].location, 'OWN_CHANNEL');
+  assert.ok(Array.isArray(channels.destinations));
   const stock = await controller.stock('Bearer seller', 'all');
   assert.equal(stock.active, 1);
   assert.equal(stock.over60, 1);
   assert.deepEqual(stock.items.map((item: any) => item.sku), ['SKU-7-AVAILABLE']);
-  assert.deepEqual((await controller.stock('Bearer other')).items.map((item: any) => item.sku), ['SKU-8']);
+  assert.deepEqual((await controller.stock('Bearer other')).items.map((item: any) => item.sku), ['ACC-SKU-8']);
   for (const payload of [summary, timeline, products, channels, stock]) {
     const encoded = JSON.stringify(payload);
     assert.ok(!encoded.includes('customer_phone'));

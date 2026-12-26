@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
-import { AdminController } from '../modules/catalog-admin/admin.controller';
+import { AdminController, saleDateValue } from '../modules/catalog-admin/admin.controller';
 
 // Editar venta: el lugar de entrega se guarda, pero cambiarlo solo no reenvía a Servicios.
 async function main() {
@@ -48,6 +48,12 @@ async function main() {
   // Una tienda externa no puede marcar Almacén.
   sale.owner_user_id = 3;
   await assert.rejects(() => edit({ salePlaceType: 'almacen' }, 'tienda'), /almacén/);
+
+  // Venta de hoy antes del mediodía: hora actual; después del mediodía u otro día: mediodía de Lima.
+  const at = (day: string, now: string) => saleDateValue(day, new Date(), new Date(now))!.toISOString();
+  assert.equal(at('2026-12-26', '2026-12-26T06:57:00.000Z'), '2026-12-26T06:57:00.000Z');
+  assert.equal(at('2026-12-26', '2026-12-26T20:00:00.000Z'), '2026-12-26T17:00:00.000Z');
+  assert.equal(at('2026-12-25', '2026-12-26T06:57:00.000Z'), '2026-12-25T17:00:00.000Z');
   console.log('sale-edit-place ok');
 }
 

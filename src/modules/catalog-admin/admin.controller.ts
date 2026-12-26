@@ -1,3 +1,4 @@
+import { accessoryCodeFrom, commercialSkuSql } from '../../utils/accessory-sku';
 import { withdrawAccessoryFromServices } from '../../utils/accessory-withdrawal';
 import { normalizeCustomerContact } from '../../utils/customer-contact';
 import { accessoryFields } from '../../utils/accessory-fields';
@@ -14,6 +15,7 @@ import { AuthService } from '../auth/auth.service';
 import { PullSyncService } from '../sync/pull.service';
 import { getAllowedIphoneModelsByNumber, ProductVersionConfig, validateProductBeforePublish } from '../../utils/product-validation';
 import { SalesSyncService } from './sales-sync.service';
+import { MALL_RATES, mallForPlace, saleDeliveryCost } from '../delivery/delivery-cost';
 import { PurchaseRequestsService } from '../purchase-requests/purchase-requests.service';
 import { runOnce } from '../../utils/run-once';
 import { canDeleteDirectly, ownerUserIdForStaff, requireRole, sellerKind } from '../../utils/staff-auth';
@@ -258,12 +260,14 @@ function promotionFinalPrice(price: number, discount: number, mode: string) {
   return +Math.max(0, computed).toFixed(2);
 }
 
-function saleDateValue(value: unknown, fallback = new Date()) {
+export function saleDateValue(value: unknown, fallback = new Date(), now = new Date()) {
   const raw = String(value || '').trim();
   if (!raw) return fallback;
-  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
-    ? new Date(`${raw}T12:00:00-05:00`)
-    : new Date(raw);
+  const dayOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  const parsed = dayOnly ? new Date(`${raw}T12:00:00-05:00`) : new Date(raw);
+  // Una venta de hoy registrada antes del mediodía no puede quedar en el futuro: Análisis no la contaría.
+  const today = new Date(now.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
+  if (dayOnly && raw === today && parsed > now) return new Date(now);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
@@ -437,6 +441,8 @@ export class AdminController {
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS accesorios_confirmados_at timestamptz NULL`);
         // Costo de la venta (vendedor externo): se copia del costo de la unidad al vender, para la ganancia.
         await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS cost_amount numeric(14,2) NULL`);
+        // Entrega cobrada al cliente: valor aparte, nunca dentro de sale_price.
+        await mgr.query(`ALTER TABLE sold_records ADD COLUMN IF NOT EXISTS delivery_cost numeric(12,2) NULL`);
       })().catch((error) => {
         this.soldRecordsReady = null;
         throw error;
@@ -540,10 +546,11 @@ export class AdminController {
 
     const where: any = {};
     if (q) {
-      const term = `%${String(q).trim()}%`;
+      const code = accessoryCodeFrom(q);
+      const term = `%${code ? `ACC-${code}` : String(q).trim()}%`;
       const query = this.stagedRepo
         .createQueryBuilder('staged')
-        .where('(staged.title ILIKE :term OR staged.sku ILIKE :term)', { term });
+        .where(`(staged.title ILIKE :term OR ${commercialSkuSql('staged')} ILIKE :term)`, { term });
       if (visibleOwnerUserId === null) query.andWhere('staged.owner_user_id IS NULL');
       else query.andWhere('staged.owner_user_id = :ownerUserId', { ownerUserId: visibleOwnerUserId });
       if (status) query.andWhere('staged.status = :status', { status });
@@ -730,6 +737,11 @@ export class AdminController {
       }
       if ('notes' in patch) patch.notes = JSON.stringify(carryCompatibilityNotes(parseNotes(patch.notes), parseNotes(staged.notes), { sku: staged.sku }));
       Object.assign(patch, accessoryFields(body, parseNotes(patch.notes ?? staged.notes) || {}));
+      // Datos comerciales editados aquí: los siguientes envíos de Servicios ya no los reemplazan.
+      const edited = ['title', 'price', 'product_condition', 'presentation'].some((key) => key in patch);
+      if (/^acc-/i.test(String(staged.sku || '')) && (edited || ('notes' in patch && parseNotes(staged.notes)?.accessoryEdited === true))) {
+        patch.notes = JSON.stringify({ ...(parseNotes(patch.notes ?? staged.notes) || {}), accessoryEdited: true });
+      }
     }
     const saleType = String(patch.sale_type ?? staged.sale_type ?? '').toUpperCase();
     const patchNotes = parseNotes(patch.notes ?? staged.notes);
@@ -1047,6 +1059,7 @@ export class AdminController {
     const saleLocation = salePlaceType === 'otro' ? (normalizeSaleLocation(body?.saleLocation) || null) : null;
     if (salePlaceType === 'almacen' && staged.owner_user_id != null) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
     // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
+    const deliveryCost = saleDeliveryCost(body?.deliveryCost);
     const accesoriosStock = this.accesoriosStockSelection(staged, body);
     if (accessoryUnit) {
       if (Number(staged.stock || 0) < quantity) {
@@ -1089,9 +1102,9 @@ export class AdminController {
         );
       }
       const saleRows = await mgr.query(
-        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18) RETURNING *`,
-        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(staged, quantity)],
+        `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount, delivery_cost)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19) RETURNING *`,
+        [staged.source_id, staged.sku || '', staged.title || staged.sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, staged.owner_user_id, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(staged, quantity), deliveryCost],
       );
       createdSale = saleRows[0];
       // El cliente pagó: la reserva activa de la unidad queda cerrada como pagada.
@@ -2481,6 +2494,7 @@ export class AdminController {
     const soldLinked = requestedLinked || (!independentUnits ? availableLinked[0] : null) || null;
     const soldUnitSku = soldLinked?.sku || product.sku || '';
     // Toda validación va antes de cualquier escritura: un 400/409 no deja la unidad a medio vender.
+    const deliveryCost = saleDeliveryCost(body?.deliveryCost);
     const accesoriosStock = this.accesoriosStockSelection(soldLinked || mainStaged, body);
     // Antes de escribir nada: las tiendas (vendedores externos) no venden «en almacén».
     if (String(body?.salePlaceType || '').trim() === 'almacen' && (soldLinked || mainStaged)?.owner_user_id != null) {
@@ -2580,9 +2594,9 @@ export class AdminController {
       : null;
     const mgr = this.productRepo.manager;
     const saleRows = await mgr.query(
-      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18) RETURNING *`,
-      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(soldLinked || mainStaged, quantity)],
+      `INSERT INTO sold_records (product_id, sku, product_title, sale_price, exchange_rate, sold_at, customer_name, customer_phone, customer_kind, sale_place_type, sale_location, owner_user_id, client_photo_url, product_image_url, accesorios_stock_ids, accesorios_stock_revision, quantity, cost_amount, delivery_cost)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19) RETURNING *`,
+      [productId, sku, product.title || sku || 'Producto', price, exchangeRate, soldAt, customerName, customerPhone, customerKind, salePlaceType, saleLocation, (soldLinked || mainStaged)?.owner_user_id ?? null, photoUrl, productImageUrl, accesoriosStock.ids === null ? null : JSON.stringify(accesoriosStock.ids), accesoriosStock.revision, quantity, saleCostAmount(soldLinked || mainStaged, quantity), deliveryCost],
     );
     const createdSale = saleRows[0];
     // La unidad vendida cierra su reserva activa (pagada si compró quien reservó; si no, liberada).
@@ -2938,15 +2952,18 @@ export class AdminController {
       if (salePlaceType === 'otro' && !saleLocation) throw new BadRequestException('Escribe el lugar donde se entregó');
       if (salePlaceType === 'almacen' && current.owner_user_id != null) throw new BadRequestException('Las tiendas no tienen almacén: escribe el lugar donde vendiste');
     }
+    // Entrega cobrada: opcional; sin el campo se conserva la guardada.
+    const deliveryCost = body?.deliveryCost === undefined ? saleDeliveryCost(current.delivery_cost) : saleDeliveryCost(body.deliveryCost);
     const rows = await mgr.query(
       `UPDATE sold_records
        SET sale_price = $1,
            sold_at = $2,
            sale_place_type = $3,
-           sale_location = $4
+           sale_location = $4,
+           delivery_cost = $6
        WHERE id = $5
        RETURNING *`,
-      [salePrice, soldAt, salePlaceType, saleLocation, saleId],
+      [salePrice, soldAt, salePlaceType, saleLocation, saleId, deliveryCost],
     );
     // TypeORM/pg devuelve [filas, cantidad] para UPDATE ... RETURNING.
     const updated = (Array.isArray(rows[0]) ? rows[0] : rows)[0];
@@ -2967,6 +2984,7 @@ export class AdminController {
     // viaja a Servicios: cambiarlo solo no genera ningún envío.
     const limaDay = (value: Date) => new Date(value.getTime() - 5 * 3600_000).toISOString().slice(0, 10);
     const changed = Number(current.sale_price) !== salePrice
+      || Number(current.delivery_cost || 0) !== Number(deliveryCost || 0)
       || limaDay(new Date(current.sold_at)) !== limaDay(soldAt);
     const sync = changed ? await this.salesSync.syncSaleEdit(updated) : null;
     return { ok: true, item: { ...updated, title: title || null }, sync };
@@ -3047,6 +3065,49 @@ export class AdminController {
       LIMIT 500
     `, [this.ownerUserIdForStaff(staff)]);
     return { items: rows };
+  }
+
+  /**
+   * Ayuda para «Entrega cobrada» al vender: la última solicitud web de ese cliente (primero la que
+   * incluye el equipo) y las tarifas de Macsomenos. Un pedido de varios equipos son varias ventas:
+   * `registered` avisa que su entrega ya se anotó en una de ellas.
+   */
+  @Get('sale-delivery')
+  async saleDelivery(
+    @Headers('authorization') authHeader: string,
+    @Query('contact') contact?: string,
+    @Query('product') product?: string,
+  ) {
+    const staff = this.requireStaff(authHeader);
+    const owner = this.ownerUserIdForStaff(staff);
+    const rates = owner === null ? MALL_RATES : [];
+    const phone = String(contact || '').replace(/\D+/g, '').slice(-9);
+    if (phone.length !== 9 || !(await this.purchaseRequests?.isReady())) return { rates, request: null };
+    await this.ensureSoldRecordsTable();
+    const rows = await this.productRepo.manager.query(
+      `SELECT pr.number, pr.delivery_option_name, pr.delivery_kind, pr.location_text, pr.district, pr.delivery_cost::float8 AS cost,
+         EXISTS (SELECT 1 FROM sold_records sr
+           WHERE sr.delivery_cost > 0 AND sr.created_at >= pr.created_at AND sr.owner_user_id IS NOT DISTINCT FROM $1::int
+             AND right(regexp_replace(COALESCE(sr.customer_phone, ''), '[^0-9]', '', 'g'), 9) = $2) AS registered
+       FROM purchase_requests pr
+       WHERE pr.owner_user_id IS NOT DISTINCT FROM $1::int AND pr.status <> 'cancelada'
+         AND right(pr.customer_phone, 9) = $2 AND pr.created_at > now() - interval '90 days'
+       ORDER BY EXISTS (SELECT 1 FROM purchase_request_items i WHERE i.request_id = pr.id AND i.product_id::text = $3) DESC,
+         pr.created_at DESC
+       LIMIT 1`,
+      [owner, phone, String(product || '')],
+    );
+    const found = rows[0];
+    return {
+      rates,
+      request: found ? {
+        number: found.number,
+        place: [found.delivery_option_name, found.location_text, found.district].filter((text, index, all) => text && all.indexOf(text) === index).join(' · '),
+        pickup: found.delivery_kind === 'pickup',
+        cost: Number(found.cost) || 0,
+        registered: Boolean(found.registered),
+      } : null,
+    };
   }
 
   @Post('contact-requests/:id/attended')
@@ -3139,7 +3200,12 @@ export class AdminController {
     `, [owner]);
     if (owner !== null) return { fixed: [], warehouse: false, frequent: frequentSalePlaces(rows, [], false) };
     const points = await mgr.query(`SELECT id::text AS id, name, aliases, name_key, alias_keys FROM delivery_points WHERE active`).catch(() => []);
-    return { fixed: ['Delivery', 'Shalom'], warehouse: true, frequent: frequentSalePlaces(rows, points) };
+    return {
+      fixed: ['Delivery', 'Shalom'],
+      warehouse: true,
+      malls: MALL_RATES.map((mall) => mall.name),
+      frequent: frequentSalePlaces(rows, points).filter((place) => !mallForPlace(place.name)),
+    };
   }
 
   @Get('possible-clients')

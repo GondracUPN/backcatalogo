@@ -1,3 +1,5 @@
+import { requestDeliveryCost, requestDeliveryName } from '../delivery/delivery-cost';
+import { commercialSku } from '../../utils/accessory-sku';
 import { accessoryPackTotal, readAccessoryPack } from '../../utils/accessory-pack';
 import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Headers, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -12,6 +14,7 @@ import { publicProduct, publicStaged } from '../../utils/public-catalog';
 import { applyReservedStock } from '../../utils/stock-reservations';
 import { DeliveryService } from '../delivery/delivery.service';
 import { PurchaseRequestsService } from '../purchase-requests/purchase-requests.service';
+import { limitRequest, visitorIp } from '../../utils/rate-limit';
 import { TelegramAlertsService } from './telegram-alerts.service';
 import { WhatsAppAlertsService } from './whatsapp-alerts.service';
 
@@ -28,33 +31,15 @@ export class CartController {
     private whatsappAlerts?: WhatsAppAlertsService,
   ) {}
 
-  private setSessionCartItems(req: any, items: CartItem[]) {
-    if (!req?.session) return;
-    req.session.cartItems = items.map((it) => ({
-      id: it.id,
-      product_id: it.product_id,
-      qty: it.qty,
-      offer_price: it.offer_price ?? null,
-    }));
-  }
-
-  private async refreshSessionCart(req: any, cartId: string) {
-    if (!req?.session || !cartId) return;
-    const items = await this.cartItems.find({ where: { cart_id: cartId }, order: { created_at: 'ASC' as any } });
-    this.setSessionCartItems(req, items);
-  }
-
   private extractCartId(req: any, opts: { body?: any; query?: any; header?: string }) {
     const byBody = opts.body?.cartId || opts.body?.cart_id;
     const byQuery = opts.query?.cartId || opts.query?.cart_id;
     const byHeader = opts.header;
     const byCookie = req?.cookies?.cart_id;
-    const bySession = req?.session?.cartId;
     if (byBody) return String(byBody);
     if (byQuery) return String(byQuery);
     if (byHeader) return String(byHeader);
     if (byCookie) return String(byCookie);
-    if (bySession) return String(bySession);
     return '';
   }
 
@@ -148,9 +133,7 @@ export class CartController {
   async list(@Req() req: any, @Query() query: any, @Headers('x-cart-id') xCartId: string) {
     const cartId = this.extractCartId(req, { query, header: xCartId });
     if (!cartId) throw new BadRequestException('missing cartId');
-    req.session.cartId = cartId;
     const items = await this.cartItems.find({ where: { cart_id: cartId }, order: { created_at: 'ASC' as any } });
-    this.setSessionCartItems(req, items);
     if (!items.length) return { items: [] };
 
     const productIds = items.map((it) => it.product_id);
@@ -190,7 +173,6 @@ export class CartController {
   async add(@Req() req: any, @Body() body: CartAddDto, @Headers('x-cart-id') xCartId: string) {
     const cartId = this.extractCartId(req, { body, header: xCartId });
     if (!cartId) throw new BadRequestException('missing cartId');
-    req.session.cartId = cartId;
     const productId = String(body?.productId || '');
     const qty = Number(body?.qty || 1);
     const offerPrice = body?.offerPrice;
@@ -225,7 +207,6 @@ export class CartController {
       existing.qty = qty;
       existing.offer_price = offer;
       await this.cartItems.save(existing);
-      await this.refreshSessionCart(req, cartId);
       return { ok: true, item: existing };
     }
 
@@ -236,7 +217,6 @@ export class CartController {
         console.error('[cart] item not persisted', { cartId, productId });
         throw new BadRequestException('cart save failed');
       }
-      await this.refreshSessionCart(req, cartId);
       return { ok: true, item: created };
     } catch (err) {
       // Posible carrera: insertar el mismo producto dos veces
@@ -245,7 +225,6 @@ export class CartController {
         fallback.qty = qty;
         fallback.offer_price = offer;
         await this.cartItems.save(fallback);
-        await this.refreshSessionCart(req, cartId);
         return { ok: true, item: fallback };
       }
       // eslint-disable-next-line no-console
@@ -258,13 +237,11 @@ export class CartController {
   async updateQty(@Req() req: any, @Param('id') id: string, @Body() body: CartUpdateDto, @Headers('x-cart-id') xCartId: string) {
     const cartId = this.extractCartId(req, { body, header: xCartId });
     if (!cartId) throw new BadRequestException('missing cartId');
-    req.session.cartId = cartId;
     const qty = Number(body?.qty || 0);
     const item = await this.cartItems.findOne({ where: { id, cart_id: cartId } });
     if (!item) throw new BadRequestException('not found');
     if (qty <= 0) {
       await this.cartItems.delete({ id });
-      await this.refreshSessionCart(req, cartId);
       return { ok: true, deleted: true };
     }
     const product = await this.products.findOne({ where: { id: item.product_id } });
@@ -274,7 +251,6 @@ export class CartController {
     this.assertAvailableQuantity(product, qty, stagedItem);
     item.qty = qty;
     await this.cartItems.save(item);
-    await this.refreshSessionCart(req, cartId);
     return { ok: true, item };
   }
 
@@ -282,9 +258,7 @@ export class CartController {
   async remove(@Req() req: any, @Param('id') id: string, @Headers('x-cart-id') xCartId: string, @Body() body: any) {
     const cartId = this.extractCartId(req, { body, header: xCartId });
     if (!cartId) throw new BadRequestException('missing cartId');
-    req.session.cartId = cartId;
     await this.cartItems.delete({ id, cart_id: cartId });
-    await this.refreshSessionCart(req, cartId);
     return { ok: true };
   }
 
@@ -292,12 +266,15 @@ export class CartController {
   async contactRequest(@Req() req: any, @Body() body: any, @Headers('x-cart-id') xCartId: string) {
     const cartId = this.extractCartId(req, { body, header: xCartId });
     if (!cartId) throw new BadRequestException('missing cartId');
-    req.session.cartId = cartId;
 
     const customerName = String(body?.name || body?.customerName || '').trim().slice(0, 120);
     const phoneDigits = String(body?.phone || body?.customerPhone || '').replace(/\D+/g, '');
     if (!customerName) throw new BadRequestException('Indica tu nombre');
     if (phoneDigits.length < 6 || phoneDigits.length > 15) throw new BadRequestException('Indica un número de WhatsApp válido');
+
+    const ip = visitorIp(req);
+    const tooMany = 'Recibimos demasiadas solicitudes seguidas. Espera unos minutos o escríbenos por WhatsApp.';
+    limitRequest('request-attempt', ip, 40, 10 * 60_000, tooMany);
 
     // Reintento o doble clic: devuelve las solicitudes ya creadas en lugar de fallar
     // con "carrito vacío" o duplicarlas.
@@ -346,11 +323,12 @@ export class CartController {
       if (option.requires_address && !address) throw new BadRequestException('Indica la dirección de entrega');
       const isPickup = option.kind === 'pickup';
       const placeText = isPickup ? option.name : (point?.name || pointText || district || option.name);
+      const optionName = requestDeliveryName(option, pointText || point?.name);
       locationScope = isPickup ? 'almacen' : 'punto_medio';
       resolvedLocationValue = isPickup
         ? 'Recoger en almacen'
-        : [option.name, point?.name || pointText, district, address].filter(Boolean).join(' · ');
-      delivery = { optionId: option.id, optionName: option.name, kind: option.kind, pointId: point?.id || null, locationText: placeText, cost: Number(option.cost) || 0 };
+        : [...new Set([optionName, point?.name || pointText, district, address].filter(Boolean))].join(' · ');
+      delivery = { optionId: option.id, optionName, kind: option.kind, pointId: point?.id || null, locationText: placeText, cost: requestDeliveryCost(option, pointText || point?.name) };
     } else {
       // Formulario anterior (sin opciones configurables).
       locationScope = String(body?.locationScope || body?.locationType || '').trim().toLowerCase();
@@ -420,7 +398,7 @@ export class CartController {
       const pack = staged?.category === 'accesorios' && !negotiated ? readAccessoryPack(this.parseNotes(staged.notes).accessoryPack) : null;
       return {
         productId: row.product_id,
-        sku: product?.sku || staged?.sku || null,
+        sku: commercialSku(staged) || product?.sku || null,
         title: String(product?.title || staged?.title || 'Producto').trim(),
         color: this.resolveRowColor(product, staged) || null,
         qty: Number(row.qty || 1),
@@ -437,6 +415,13 @@ export class CartController {
       groups.set(key, [...(groups.get(key) || []), item]);
     }
 
+    // Solo cuentan las solicitudes que se van a crear: los errores del formulario no gastan cupo.
+    // El límite por IP es amplio porque varios celulares comparten la IP de su operador.
+    limitRequest('request-phone', phoneDigits.slice(-9), 5, 60 * 60_000, tooMany);
+    limitRequest('request-ip', ip, 10, 10 * 60_000, tooMany);
+
+    // Una sola entrega por pedido: si hay equipos de varios dueños, no se cobra dos veces.
+    const chargedGroup = groups.has('shared') ? 'shared' : [...groups.keys()][0];
     const insertedIds: string[] = [];
     const numbers: string[] = [];
     // Todo o nada: registro anterior, solicitud nueva y vaciado del carrito.
@@ -485,7 +470,7 @@ export class CartController {
             district,
             address,
             notes,
-            deliveryCost: delivery.cost,
+            deliveryCost: ownerGroup === chargedGroup ? delivery.cost : 0,
             items: groupItems.map((item) => ({ productId: item.productId, sku: item.sku, title: item.title, color: item.color, qty: item.qty, unitPrice: item.price, lineTotal: item.lineTotal })),
           });
           numbers.push(request.number);
@@ -512,7 +497,6 @@ export class CartController {
     }
     this.telegramAlerts?.kick();
     this.whatsappAlerts?.kick();
-    await this.refreshSessionCart(req, cartId);
 
     return { ok: true, id: insertedIds[0] || null, ids: insertedIds, numbers };
   }

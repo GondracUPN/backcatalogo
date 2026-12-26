@@ -1,3 +1,4 @@
+import { withCommercialSkus } from '../../utils/accessory-sku';
 import { runOnce } from '../../utils/run-once';
 import type { SqlRunner } from './seller-profiles.store';
 
@@ -73,11 +74,12 @@ export async function createDeleteRequest(db: SqlRunner, input: {
 
 export async function listDeleteRequests(db: SqlRunner, ownerUserId: number | null, status = 'pending') {
   await ensureDeleteRequestsTable(db);
-  return rowsOf(await db.query(
+  const rows = rowsOf(await db.query(
     `SELECT ${DELETE_REQUEST_COLUMNS} FROM product_delete_requests
      WHERE owner_user_id IS NOT DISTINCT FROM $1 AND status = $2 ORDER BY created_at DESC LIMIT 200`,
     [ownerUserId, status],
   ));
+  return withCommercialSkus(async (sql, params) => rowsOf(await db.query(sql, params)), rows);
 }
 
 export async function loadDeleteRequest(db: SqlRunner, id: string, ownerUserId: number | null) {

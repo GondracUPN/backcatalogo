@@ -1,3 +1,4 @@
+import { commercialSku } from '../utils/accessory-sku';
 import { strict as assert } from 'assert';
 import { canTransition, TRANSITIONS } from '../modules/purchase-requests/request-status';
 import { PurchaseRequestsService } from '../modules/purchase-requests/purchase-requests.service';
@@ -130,6 +131,29 @@ const baseRequest = { id: '11111111-1111-1111-1111-111111111111', status: 'nueva
     await assert.rejects(() => cart.contactRequest({ session: {} }, { cartId: 'c', name: 'Ana', phone: '987654321', locationScope: 'shalom' }, ''), /lugar de entrega/);
     // El modo de respaldo admite Shalom con destino; llega a validar el carrito.
     await assert.rejects(() => cart.contactRequest({ session: {} }, { cartId: 'c', name: 'Ana', phone: '987654321', locationScope: 'shalom', locationValue: 'Arequipa, Cerro Colorado' }, ''), /carrito está vacío/);
+  }
+
+  // Accesorios: la solicitud y su búsqueda usan el código comercial, también las ya guardadas con el lote.
+  {
+    const pg = new PGlite();
+    try {
+      await pg.exec(`CREATE TABLE delivery_points (id uuid, name text);
+        CREATE TABLE purchase_requests (id uuid, number text, status text, owner_user_id int, customer_name text, customer_phone text, delivery_point_id uuid, created_at timestamptz DEFAULT now());
+        CREATE TABLE purchase_request_items (request_id uuid, sku text, title text, qty int, color text);
+        CREATE TABLE purchase_request_events (request_id uuid, created_at timestamptz);
+        CREATE TABLE stock_reservations (request_id uuid, created_at timestamptz, released_at timestamptz, expires_at timestamptz);
+        CREATE TABLE staged_products (sku text, category text, notes text);
+        INSERT INTO purchase_requests (id, number, status, customer_name, customer_phone) VALUES ('${baseRequest.id}', 'SOL-1', 'nueva', 'Ana', '987');
+        INSERT INTO purchase_request_items VALUES ('${baseRequest.id}', 'acc-lot-509', 'Cable', 1, NULL), ('${baseRequest.id}', 'MS-20', 'MacBook', 1, NULL);
+        INSERT INTO staged_products VALUES ('acc-lot-509', 'accesorios', '{"accessoryCode":16}');`);
+      const service = new PurchaseRequestsService({ query: async (sql: string, values?: unknown[]) => (await pg.query(sql, values)).rows } as unknown as DataSource);
+      assert.deepEqual((await service.detail(admin as any, baseRequest.id)).items.map((i: any) => i.sku), ['ACC-16', 'MS-20']);
+      for (const [q, total] of [['ACC-16', 1], ['acc 16', 1], ['MS-20', 1], ['ACC-17', 0]] as const) {
+        assert.equal((await service.list(admin as any, { q })).total, total, q);
+      }
+    } finally { await pg.close(); }
+    assert.equal(commercialSku({ sku: 'acc-lot-509', category: 'accesorios', notes: '{"accessoryCode":16}' }), 'ACC-16');
+    assert.equal(commercialSku({ sku: 'MS-20', category: 'macbook', notes: '{}' }), 'MS-20');
   }
 
   // Alertas del panel: filtra cancelaciones ya guardadas y conserva avisos activos y antiguos.

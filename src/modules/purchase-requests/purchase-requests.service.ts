@@ -1,3 +1,4 @@
+import { accessoryCodeFrom, commercialSkuSql, withCommercialSkus } from '../../utils/accessory-sku';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
 import { ownerUserIdForStaff, StaffPayload } from '../../utils/staff-auth';
@@ -96,9 +97,11 @@ export class PurchaseRequestsService {
     }
     const q = String(query.q || '').trim();
     if (q) {
-      params.push(`%${q}%`);
+      const code = accessoryCodeFrom(q);
+      params.push(`%${code ? `ACC-${code}` : q}%`);
       where.push(`(pr.number ILIKE $${params.length} OR pr.customer_name ILIKE $${params.length} OR pr.customer_phone ILIKE $${params.length}
-        OR EXISTS (SELECT 1 FROM purchase_request_items i WHERE i.request_id = pr.id AND (i.title ILIKE $${params.length} OR i.sku ILIKE $${params.length})))`);
+        OR EXISTS (SELECT 1 FROM purchase_request_items i WHERE i.request_id = pr.id AND (i.title ILIKE $${params.length} OR i.sku ILIKE $${params.length}
+          OR (i.sku ~* '^acc-(ref|lot)-' AND EXISTS (SELECT 1 FROM staged_products s WHERE s.sku = i.sku AND ${commercialSkuSql('s')} ILIKE $${params.length})))))`);
     }
     const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 30));
     const page = Math.max(1, Number(query.page) || 1);
@@ -140,7 +143,7 @@ export class PurchaseRequestsService {
         [id],
       ),
     ]);
-    return { ...request, items, events, reservations, allowedTransitions: TRANSITIONS[request.status as RequestStatus] || [] };
+    return { ...request, items: await withCommercialSkus((sql, values) => this.db.query(sql, values), items), events, reservations, allowedTransitions: TRANSITIONS[request.status as RequestStatus] || [] };
   }
 
   /**

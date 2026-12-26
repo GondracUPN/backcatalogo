@@ -1,7 +1,8 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, Post, Query, Req } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { AuthService } from '../auth/auth.service';
 import { ownerUserIdForStaff, requireRole, sellerKind } from '../../utils/staff-auth';
+import { limitRequest, visitorIp } from '../../utils/rate-limit';
 import { AnalyticsService, parseRange } from './analytics.service';
 import { cleanEvent } from './event-ingest';
 import { sellerTraffic } from './seller-traffic';
@@ -19,7 +20,9 @@ export class AnalyticsController {
    */
   @Post('site/events')
   @HttpCode(204)
-  async ingest(@Body() body: any) {
+  async ingest(@Body() body: any, @Req() req?: any) {
+    // La web envía como mucho un lote cada 2,5 s; el margen cubre varias personas tras la misma IP.
+    limitRequest('events', visitorIp(req), 120, 60_000, 'Demasiados eventos');
     const raw = Array.isArray(body?.events) ? body.events : [];
     if (raw.length > MAX_EVENTS) throw new BadRequestException(`Máximo ${MAX_EVENTS} eventos por envío`);
     const context = {

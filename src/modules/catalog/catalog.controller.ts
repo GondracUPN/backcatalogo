@@ -1,10 +1,12 @@
-import { Body, Controller, Get, HttpCode, NotFoundException, Param, Post, Query } from '@nestjs/common';
+import { commercialSku } from '../../utils/accessory-sku';
+import { Body, Controller, Get, HttpCode, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, Not } from 'typeorm';
 import { CatalogPublic } from '../../entities/catalog-public.entity';
 import { CatalogProduct } from '../../entities/catalog-product.entity';
 import { StagedProduct } from '../../entities/staged-product.entity';
 import { CatalogView } from '../../entities/catalog-view.entity';
+import { limitRequest, visitorIp } from '../../utils/rate-limit';
 import { runOnce } from '../../utils/run-once';
 import { parseRowNotes, publicNotes, publicProduct, publicStaged } from '../../utils/public-catalog';
 import { applyReservedQty, reservedQtyByProduct } from '../../utils/stock-reservations';
@@ -16,9 +18,12 @@ type PublicSeller = PublicSellerContact;
 
 type HydratedRow = { pub: CatalogPublic; product?: CatalogProduct; staged?: StagedProduct; availability: PublicAvailability };
 
+// Categorías con página propia; todo lo demás se agrupa en «Otros».
+const OWN_CATEGORIES = ['macbook', 'ipad', 'iphone', 'watch', 'accesorios'];
+
 function publicCategoryGroup(value: unknown) {
   const category = String(value || '').trim().toLowerCase();
-  return ['macbook', 'ipad', 'iphone', 'watch', 'accesorios'].includes(category) ? category : 'otros';
+  return OWN_CATEGORIES.includes(category) ? category : 'otros';
 }
 
 @Controller('catalog')
@@ -183,7 +188,7 @@ export class CatalogController {
     return {
       id: pub.id,
       product_id: pub.product_id,
-      sku: product?.sku || staged?.sku || notes?.manualSku || notes?.sourceSku || undefined,
+      sku: commercialSku({ sku: product?.sku || staged?.sku, category: staged?.category, notes: staged?.notes }) || notes?.manualSku || notes?.sourceSku || undefined,
       slug: pub.slug,
       category: publicCategoryGroup(pub.category),
       image: img,
@@ -292,7 +297,7 @@ export class CatalogController {
   async list(@Query('q') q?: string, @Query('category') category?: string) {
     const where: any = { is_published: true };
     if (category === 'otros') {
-      where.category = Not(In(['macbook', 'ipad', 'iphone', 'watch']));
+      where.category = Not(In(OWN_CATEGORIES));
     } else if (category) {
       where.category = category;
     }
@@ -438,7 +443,7 @@ export class CatalogController {
     // se hidrataba dos veces y se repetían producto, staged y reservas.
     const category = publicCategoryGroup(pub.category);
     const sameCategory = published.filter((row) => category === 'otros'
-      ? row.category != null && !['macbook', 'ipad', 'iphone', 'watch'].includes(row.category) // igual que Not(In(...)) en SQL
+      ? row.category != null && !OWN_CATEGORIES.includes(row.category) // igual que Not(In(...)) en SQL
       : row.category === pub!.category);
     const siblings = await this.hydratePublicRows(sameCategory, [pub.product_id]);
     const own = siblings.find(row => row.pub.id === pub!.id);
@@ -480,11 +485,12 @@ export class CatalogController {
 
   @Post('views')
   @HttpCode(200)
-  async trackView(@Body() body: any) {
+  async trackView(@Body() body: any, @Req() req?: any) {
+    limitRequest('views', visitorIp(req), 60, 60_000, 'Demasiadas visitas');
     const productId = String(body?.productId || '').trim();
     const productSlug = String(body?.productSlug || '').trim();
-    const sessionId = String(body?.sessionId || '').trim();
-    const path = String(body?.path || '').trim();
+    const sessionId = String(body?.sessionId || '').trim().slice(0, 80);
+    const path = String(body?.path || '').trim().slice(0, 200);
 
     if (!productId || !productSlug || !sessionId) {
       return { ok: false };
